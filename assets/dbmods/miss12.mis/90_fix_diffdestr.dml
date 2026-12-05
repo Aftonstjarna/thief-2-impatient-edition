@@ -1,0 +1,50 @@
+DML1
+
+#script "squirrel"
+
+-ObjProp 407 "DiffDestroy"
+-ObjProp 430 "DiffDestroy"
+-ObjProp 779 "DiffDestroy"
+-ObjProp 810 "DiffDestroy"
+-ObjProp 76 "DiffPermit"
+-ObjProp 281 "DiffPermit"
+-ObjProp 297 "DiffPermit"
+-ObjProp 298 "DiffPermit"
+-ObjProp 302 "DiffPermit"
+-ObjProp 313 "DiffPermit"
+-ObjProp 318 "DiffPermit"
+-ObjProp 319 "DiffPermit"
+-ObjProp 321 "DiffPermit"
+-ObjProp 327 "DiffPermit"
+-ObjProp 328 "DiffPermit"
+-ObjProp 333 "DiffPermit"
+-ObjProp 334 "DiffPermit"
+-ObjProp 338 "DiffPermit"
+-ObjProp 345 "DiffPermit"
+-ObjProp 957 "DiffPermit"
+-ObjProp 977 "DiffPermit"
+-ObjProp 1174 "DiffPermit"
+-ObjProp 1175 "DiffPermit"
+-ObjProp 1176 "DiffPermit"
+-ObjProp 1177 "DiffPermit"
+-ObjProp 1178 "DiffPermit"
+-ObjProp 1189 "DiffPermit"
+-ObjProp 1190 "DiffPermit"
+-ObjProp 1191 "DiffPermit"
+-ObjProp 1192 "DiffPermit"
+-ObjProp 1193 "DiffPermit"
+-ObjProp 1194 "DiffPermit"
+-ObjProp 2143 "DiffPermit"
+-ObjProp 2158 "DiffPermit"
+
+Create "Marker" "T2DiffFixMarker"
+{
+	+ObjProp "Scripts"
+	{
+		"Script 0" "T2DiffFix"
+	}
+	+ObjProp "DesignNote"
+	{
+		"" "t2mis=miss12"
+	}
+}

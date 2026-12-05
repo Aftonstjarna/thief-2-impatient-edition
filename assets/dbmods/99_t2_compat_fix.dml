@@ -1,0 +1,36 @@
+DML1
+
+// 1. HealingPotion (-2547): retail Thief 2 TimedPotion inherits C++ EatFood.
+// In Thief 1 Remastered, TimedPotion is a Squirrel script that returns early for
+// HealingPotion, leaving nothing to trigger EatFood. Attach native 64-bit EatFood
+// alongside CloneContactFrob so all 73 Healing Potions heal Garrett properly.
+ObjProp "HealingPotion" "Scripts"
+{
+	"Script 0" "EatFood"
+	"Script 1" "CloneContactFrob"
+	"Script 2" "TimedPotion"
+	"Script 3" ""
+	"Don't Inherit" FALSE
+}
+
+// 2. NumberButton (-2249): clear Don't Inherit so native 64-bit StdButton handles
+// click sound, Locked check, joint animation, and TurnOn while Squirrel NumberButton
+// updates TrapQVar for keypad Odometers.
+ObjProp "NumberButton" "Scripts"
+{
+	"Script 0" "NumberButton"
+	"Script 1" ""
+	"Script 2" ""
+	"Script 3" ""
+	"Don't Inherit" FALSE
+}
+
+// 3. Garrett (-2099): clear nonexistent dev script PlayerCheatScript from slot 3
+// so Nightdive's NDPlayer attaches cleanly with no slot-exhaustion error.
+ObjProp "Garrett" "Scripts"
+{
+	"Script 0" "Sanctifier"
+	"Script 1" "CamReturn"
+	"Script 2" "SecretSounds"
+	"Script 3" ""
+}

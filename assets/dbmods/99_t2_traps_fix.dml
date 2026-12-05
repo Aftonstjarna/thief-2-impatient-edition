@@ -1,0 +1,15 @@
+DML1
+
+// Thief 1 Remastered's gen-windows-x86_64.dll lacks Thief 2 StdTrap / TrapFlags support.
+// Redirect archetypes that carry built-in TrapFlags (Inverter: Invert=2, CreateTrap: NoOff=8)
+// to TrapFlags-aware Squirrel equivalents in T2_Gen.nut so both mission instances and
+// DML-created objects (e.g., miss16.mis.dml Inverter) behave identically to Thief 2.
+ObjProp "Inverter" "Scripts"
+{
+	"Script 0" "T2TrapRelay"
+}
+
+ObjProp "CreateTrap" "Scripts"
+{
+	"Script 0" "T2TrapRelease"
+}

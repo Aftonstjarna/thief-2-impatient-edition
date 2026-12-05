@@ -1,0 +1,40 @@
+DML1
+
+// Restore radial WaterStim on WaterArrFX (parent of H2OCore and HolyH2OCore).
+// mods/thiefee.kpf/sq_scripts/content/tweaks/tweaks_arrows.nut redirects
+// CfgTweqEmit "Emit what" to "ND-WaterSplash", bypassing H2OSplash (which
+// owns the Radius WaterStim in Thief 2, whereas in Thief 1 H2OCore inherits
+// directly from H2OSplash).
+++StimSource "WaterArrFX" "WaterStim"
+{
+	Intensity 6.0
+	Propagator "Radius"
+	{
+		Life
+		{
+			"Flags" "[None]"
+			"Period" 5000
+			"Max Firings" 1
+			"Intensity Slope" 0.0
+		}
+		Shape
+		{
+			"Radius" 3.5
+			"Flags" "[None]"
+			"Dispersion" "Linear"
+		}
+	}
+}
+
+// Allow gaslights (gaslight, MechGaslight) to inherit native 64-bit
+// Extinguishable/AnimLight from Extinguishable (-1450) alongside GasLight.
+// Native Extinguishable handles AnimLight, SelfIllum=0, CfgTweqModels["Model 5"]
+// (gaslite1/mecgas0), ~ParticleAttachement TurnOff/TurnOn, AmbientHacked,
+// and ControlDevice; Squirrel GasLight adds FrobWorldEnd->TurnOff, FrobInert,
+// and SuspObj.
+ObjProp "gaslights" "Scripts"
+{
+	"Script 0" "GasLight"
+	"Don't Inherit" FALSE
+}
+

@@ -1,0 +1,35 @@
+DML1
+
+#script "squirrel"
+#script "miss12"
+
+-ObjProp 134 "DiffDestroy"
+-ObjProp 281 "DiffDestroy"
+-ObjProp 295 "DiffDestroy"
+-ObjProp 325 "DiffDestroy"
+-ObjProp 326 "DiffDestroy"
+-ObjProp 328 "DiffDestroy"
+-ObjProp 340 "DiffDestroy"
+-ObjProp 343 "DiffDestroy"
+-ObjProp 428 "DiffDestroy"
+-ObjProp 457 "DiffDestroy"
+-ObjProp 963 "DiffDestroy"
+-ObjProp 976 "DiffDestroy"
+-ObjProp 981 "DiffDestroy"
+-ObjProp 1000 "DiffDestroy"
+-ObjProp 1002 "DiffDestroy"
+-ObjProp 1004 "DiffDestroy"
+-ObjProp 1006 "DiffDestroy"
+-ObjProp 1008 "DiffDestroy"
+
+Create "Marker" "T2DiffFixMarker"
+{
+	+ObjProp "Scripts"
+	{
+		"Script 0" "T2DiffFix"
+	}
+	+ObjProp "DesignNote"
+	{
+		"" "t2mis=miss5"
+	}
+}

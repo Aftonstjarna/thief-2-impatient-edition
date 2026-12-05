@@ -1,0 +1,5 @@
+/target
+/t2-re-impatient-installer
+*.exe
+*.kpf
+*.kpf.tmp
