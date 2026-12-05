@@ -166,6 +166,107 @@ fn spawn_ffmpeg(ffmpeg: &Path, args: &[&str]) -> std::io::Result<std::process::O
     cmd.output()
 }
 
+pub fn mission_thumb_seek(miss_num: u32) -> &'static str {
+    match miss_num {
+        1 => "00:00:46",
+        2 => "00:00:41",
+        4 => "00:00:42",
+        5 => "00:00:32",
+        6 => "00:01:14",
+        7 => "00:00:52",
+        8 => "00:00:50",
+        9 => "00:00:41",
+        10 => "00:00:37",
+        11 => "00:01:05",
+        12 => "00:01:03",
+        13 => "00:00:27",
+        14 => "00:01:14",
+        15 => "00:00:44",
+        16 => "00:02:21",
+        _ => "00:00:30",
+    }
+}
+
+pub fn extract_single_thumb(
+    ffmpeg: &Path,
+    video_path: &Path,
+    miss_num: u32,
+    work_dir: &Path,
+) -> Option<Vec<u8>> {
+    let tpath = work_dir.join(format!("thumb_m{}.png", miss_num));
+    let in_s = video_path.to_string_lossy().into_owned();
+    let tpath_s = tpath.to_string_lossy().into_owned();
+    for seek in [mission_thumb_seek(miss_num), "00:00:03", "00:00:00"] {
+        let t_args = [
+            "-y",
+            "-ss",
+            seek,
+            "-i",
+            &in_s,
+            "-vf",
+            "scale=264:198:flags=lanczos",
+            "-frames:v",
+            "1",
+            &tpath_s,
+        ];
+        if let Ok(to) = spawn_ffmpeg(ffmpeg, &t_args) {
+            if to.status.success() {
+                if let Ok(bytes) = fs::read(&tpath) {
+                    if !bytes.is_empty() {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_mission_thumbs_only(
+    ffmpeg: &Path,
+    mov_dir: &Path,
+    work_dir: &Path,
+    mission_nums: &[u32],
+) -> std::collections::HashMap<u32, Vec<u8>> {
+    let mut thumbs = std::collections::HashMap::new();
+    let Ok(entries) = fs::read_dir(mov_dir) else {
+        return thumbs;
+    };
+    if fs::create_dir_all(work_dir).is_err() {
+        return thumbs;
+    }
+    let mut by_num = std::collections::HashMap::new();
+    for dent in entries.flatten() {
+        let p = dent.path();
+        let is_avi = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("avi"))
+            .unwrap_or(false);
+        if !is_avi {
+            continue;
+        }
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if let Some(m) = stem.strip_prefix('b').and_then(|s| s.parse::<u32>().ok()) {
+            if mission_nums.contains(&m) {
+                by_num.insert(m, p);
+            }
+        }
+    }
+    for &m in mission_nums {
+        if let Some(avi_path) = by_num.get(&m) {
+            if let Some(png) = extract_single_thumb(ffmpeg, avi_path, m, work_dir) {
+                thumbs.insert(m, png);
+            }
+        }
+    }
+    thumbs
+}
+
 pub fn convert_movies_parallel<F: Fn(usize, usize, &str) + Sync>(
     ffmpeg: &Path,
     jobs: Vec<MovieJob>,
@@ -238,35 +339,9 @@ pub fn convert_movies_parallel<F: Fn(usize, usize, &str) + Sync>(
                     }
                 }
 
-                let mut thumb_png = None;
-                if let Some(mnum) = job.extract_thumb_miss {
-                    let tpath = work_dir.join(format!("thumb_m{}.png", mnum));
-                    let tpath_s = tpath.to_string_lossy().into_owned();
-                    for seek in ["00:00:03", "00:00:00"] {
-                        let t_args = [
-                            "-y",
-                            "-ss",
-                            seek,
-                            "-i",
-                            &in_s,
-                            "-vf",
-                            "scale=264:198:flags=lanczos",
-                            "-frames:v",
-                            "1",
-                            &tpath_s,
-                        ];
-                        if let Ok(to) = spawn_ffmpeg(ffmpeg, &t_args) {
-                            if to.status.success() {
-                                if let Ok(bytes) = fs::read(&tpath) {
-                                    if !bytes.is_empty() {
-                                        thumb_png = Some((mnum, bytes));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let thumb_png = job
+                    .extract_thumb_miss
+                    .and_then(|mnum| extract_single_thumb(ffmpeg, &job.avi_path, mnum, work_dir).map(|b| (mnum, b)));
 
                 results.lock().unwrap().push(MovieResult {
                     kpf_webm_path: format!("movies/{}.webm", job.stem_low),

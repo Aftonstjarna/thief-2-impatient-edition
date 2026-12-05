@@ -1,6 +1,6 @@
 use crate::detect::{find_ci_path, T2_MISSION_NUMS};
 use crate::dml::patch_dml_content;
-use crate::ffmpeg::{convert_movies_parallel, MovieJob};
+use crate::ffmpeg::{convert_movies_parallel, extract_mission_thumbs_only, MovieJob};
 use crate::imgconv::{dds_to_png, make_campaign_image_png, resize_png_to_thumb};
 use crate::overlay::{OVERLAY_DMLS, OVERLAY_META, OVERLAY_SCRIPTS, STOCK_DARK_GAM_DML};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -498,21 +498,6 @@ pub fn build_thief2_kpf<F: FnMut(f32, &str) + Send>(
         })
         .and_then(|e| e.src.read_bytes(&mut opened_zips).ok());
 
-    let mut fallback_miss_pcx: HashMap<u32, Vec<u8>> = HashMap::new();
-    for &m in T2_MISSION_NUMS {
-        let map_key = format!("intrface/miss{}/english/m{:02}.pcx", m, m);
-        let alt_key = format!("intrface/miss{}/english/p001r000.pcx", m);
-        let alt2_key = format!("intrface/miss{}/english/p002r000.pcx", m);
-        let found = entries
-            .get(&map_key)
-            .or_else(|| entries.get(&alt_key))
-            .or_else(|| entries.get(&alt2_key))
-            .and_then(|e| e.src.read_bytes(&mut opened_zips).ok());
-        if let Some(bytes) = found {
-            fallback_miss_pcx.insert(m, bytes);
-        }
-    }
-
     for (low, item) in entries {
         // Always strip 32-bit .osm binaries, sq_scripts/init.nut, and .avi (handled via ffmpeg below)
         if low.ends_with(".osm") || low == "sq_scripts/init.nut" || low.ends_with(".avi") {
@@ -618,7 +603,11 @@ pub fn build_thief2_kpf<F: FnMut(f32, &str) + Send>(
     let _ = fs::remove_dir_all(&work_tmp_dir);
 
     let mut mission_thumbs: HashMap<u32, Vec<u8>> = HashMap::new();
-    if !cfg.skip_movies {
+    if cfg.skip_movies {
+        if let (Some(ff), Some(mov_dir)) = (cfg.ffmpeg_path.as_deref(), find_ci_path(&cfg.t2_dir, &["MOVIES"])) {
+            mission_thumbs = extract_mission_thumbs_only(ff, &mov_dir, &work_tmp_dir, T2_MISSION_NUMS);
+        }
+    } else {
         if let Some(mov_dir) = find_ci_path(&cfg.t2_dir, &["MOVIES"]) {
             let mut jobs = Vec::new();
             for dent in fs::read_dir(&mov_dir).map_err(|e| e.to_string())?.flatten() {
@@ -682,17 +671,15 @@ pub fn build_thief2_kpf<F: FnMut(f32, &str) + Send>(
         "campaignimage.png".into(),
         StagedEntry {
             canon_path: "campaignimage.png".into(),
-            src: SourceEntry::Memory(camp_png),
+            src: SourceEntry::Memory(camp_png.clone()),
         },
     );
 
     for &m in T2_MISSION_NUMS {
         let thumb_bytes = if let Some(b) = mission_thumbs.remove(&m) {
             b
-        } else if let Some(pcx) = fallback_miss_pcx.get(&m) {
-            resize_png_to_thumb(pcx, true)?
         } else {
-            resize_png_to_thumb(&make_campaign_image_png(None)?, false)?
+            resize_png_to_thumb(&camp_png, false)?
         };
         let path = format!("menu/miss/miss{}.png", m);
         filtered.insert(

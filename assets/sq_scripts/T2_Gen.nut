@@ -495,7 +495,8 @@ class ActiveFlashMine extends SqRootScript
         if (Object.Exists(arch))
         {
             local disarmed = Object.Create(arch);
-            local frobber = ("Frobber" in message()) ? message().Frobber : 0;
+            local frobber = 0;
+            try { frobber = message().Frobber; } catch (e) {}
             if (frobber != 0 && Object.Exists(frobber))
                 Container.Add(disarmed, frobber, 0, 1);
             else
@@ -1526,7 +1527,8 @@ class Clock extends SqRootScript
     function OnFrobWorldEnd()
     {
         UpdateHands();
-        local frobber = ("Frobber" in message()) ? message().Frobber : 0;
+        local frobber = 0;
+        try { frobber = message().Frobber; } catch (e) {}
         Sound.PlayEnvSchema(self, "Event Activate", self, frobber, eEnvSoundLoc.kEnvSoundAtObjLoc);
     }
 }
@@ -1557,22 +1559,45 @@ class BigClockFace extends SqRootScript
 
 class Instrument extends SqRootScript
 {
-    function PlayInstrument()
+    function PlayInstrument(fromInv)
     {
         local frobber = 0;
-        if ("Frobber" in message())
-            frobber = message().Frobber;
-        Sound.PlayEnvSchema(self, "Event Activate", self, frobber, eEnvSoundLoc.kEnvSoundAtObjLoc);
+        try { frobber = message().Frobber; } catch (e) {}
+        if (frobber == 0 || !Object.Exists(frobber))
+            frobber = T2FindPlayer();
+
+        local loc = fromInv ? eEnvSoundLoc.kEnvSoundAmbient : eEnvSoundLoc.kEnvSoundAtObjLoc;
+        local played = false;
+        try {
+            played = Sound.PlayEnvSchema(self, "Event Activate", self, frobber, loc);
+        } catch (e) {}
+
+        if (!played)
+        {
+            local schema = "";
+            if (Object.InheritsFrom(self, "SignalWhistle"))
+                schema = "use_birdcall";
+            else if (Property.Possessed(self, "GameDesc"))
+                schema = Property.Get(self, "GameDesc");
+
+            if (schema != null && schema != "" && Object.Exists(schema))
+            {
+                if (fromInv)
+                    Sound.PlaySchemaAmbient(self, schema);
+                else
+                    Sound.PlaySchemaAtObject(self, schema, self);
+            }
+        }
     }
 
     function OnFrobWorldEnd()
     {
-        PlayInstrument();
+        PlayInstrument(false);
     }
 
     function OnFrobInvEnd()
     {
-        PlayInstrument();
+        PlayInstrument(true);
     }
 }
 
@@ -2040,7 +2065,9 @@ class T2TrigFlicker extends T2StdTrap
 
     function OnTweqComplete()
     {
-        if (("Type" in message()) && message().Type != eTweqType.kTweqTypeFlicker)
+        local t = 0;
+        try { t = message().Type; } catch (e) {}
+        if (t != eTweqType.kTweqTypeFlicker)
             return;
         if (IsDataSet("IsOn") && GetData("IsOn").tointeger() != 0)
             Link.BroadcastOnAllLinks(self, "TurnOn", "ControlDevice");
@@ -2115,7 +2142,9 @@ class T2TrigQVar extends SqRootScript
         local res = ParseAndEval();
         if (res == null)
             return;
-        if (("m_pName" in message()) && message().m_pName.tolower() != res[0].tolower())
+        local qname = "";
+        try { qname = message().m_pName; } catch (e) {}
+        if (qname != "" && qname.tolower() != res[0].tolower())
             return;
         local prev = IsDataSet("TrigPrev") ? (GetData("TrigPrev").tointeger() != 0) : false;
         if (res[1] == prev)

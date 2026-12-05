@@ -248,12 +248,18 @@ class WhistleCall extends SqRootScript
 {
     function OnFrobInvEnd()
     {
+        local frobber = 0;
+        try { frobber = message().Frobber; } catch (e) {}
+        if (frobber == 0 || !Object.Exists(frobber))
+            frobber = Object.Named("Player");
+        local srcObj = (frobber != 0 && Object.Exists(frobber)) ? frobber : self;
+
         foreach (lnk in Link.GetAll("ScriptParams", self))
         {
             local maxDist = LinkTools.LinkGetData(lnk, "").tointeger();
             local dest = LinkDest(lnk);
             if (dest != 0 && Object.Exists(dest) &&
-                (Object.Position(self) - Object.Position(dest)).Length() < maxDist.tofloat() &&
+                (Object.Position(srcObj) - Object.Position(dest)).Length() < maxDist.tofloat() &&
                 Quest.Get("goal_state_0") != 1)
             {
                 Quest.Set("goal_state_0", 1, 0);
