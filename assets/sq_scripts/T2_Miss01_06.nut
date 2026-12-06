@@ -248,6 +248,16 @@ class WhistleCall extends SqRootScript
 {
     function OnFrobInvEnd()
     {
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (aborted)
+            return;
+
+        local now = GetTime();
+        if (IsDataSet("LastUse") && GetData("LastUse") == now)
+            return;
+        SetData("LastUse", now);
+
         local frobber = 0;
         try { frobber = message().Frobber; } catch (e) {}
         if (frobber == 0 || !Object.Exists(frobber))

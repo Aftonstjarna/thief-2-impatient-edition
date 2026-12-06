@@ -537,108 +537,236 @@ class ActiveGasMine extends ActiveFlashMine
 
 class CameraAlert extends SqRootScript
 {
-    function SetCameraEnabled(enable)
+    deactivateOnSlain = true;
+
+    function StopAwarenessTimer()
     {
-        if (enable)
+        if (IsDataSet("AwarenessTimer"))
         {
-            ClearData("CamOff");
-            if (Object.Exists("M-AI-Stasis") && Object.HasMetaProperty(self, "M-AI-Stasis"))
-                Object.RemoveMetaProperty(self, "M-AI-Stasis");
-            Property.Set(self, "AI_AlertCap", "Max level", 3);
-            T2TweqControl(self, eTweqType.kTweqTypeJoints, eTweqDo.kTweqDoActivate);
-            T2TweqControl(self, eTweqType.kTweqTypeModels, eTweqDo.kTweqDoActivate);
+            KillTimer(GetData("AwarenessTimer"));
+            ClearData("AwarenessTimer");
         }
-        else
+    }
+
+    function ReleaseAlarm()
+    {
+        StopAwarenessTimer();
+        ClearData("AlarmActive");
+        BroadcastAlert(false);
+    }
+
+    function SetModel(index)
+    {
+        if (!Property.Possessed(self, "CfgTweqModels"))
+            return;
+        local model = Property.Get(self, "CfgTweqModels", "Model " + index);
+        if (model != null && model != "")
+            Property.SetSimple(self, "ModelName", model);
+    }
+
+    function BroadcastAlert(alerted)
+    {
+        local event = alerted ? "TurnOn" : "TurnOff";
+        Link.BroadcastOnAllLinks(self, event, "ControlDevice");
+        Link.BroadcastOnAllLinks(self, "CUSIC", "ControlDevice");
+    }
+
+    function UpdateAwareness()
+    {
+        if (Object.HasMetaProperty(self, "M-AI-Stasis"))
+            return;
+
+        local level = AI.GetAlertLevel(self);
+        if (level != eAIScriptAlertLevel.kHighAlert)
         {
-            SetData("CamOff", 1);
-            if (IsDataSet("Alarming"))
+            if (IsDataSet("AlarmActive"))
             {
-                ClearData("Alarming");
-                T2BroadcastControl(self, "TurnOff");
+                ReleaseAlarm();
+                SetModel(level + 1);
             }
-            AI.ClearAlertness(self);
-            Property.Set(self, "AI_AlertCap", "Max level", 0);
-            if (Object.Exists("M-AI-Stasis") && !Object.HasMetaProperty(self, "M-AI-Stasis"))
-                Object.AddMetaProperty(self, "M-AI-Stasis");
-            T2TweqControl(self, eTweqType.kTweqTypeJoints, eTweqDo.kTweqDoHalt);
-            T2TweqControl(self, eTweqType.kTweqTypeModels, eTweqDo.kTweqDoHalt);
-            Sound.HaltSpeech(self);
+            return;
         }
+
+        local seconds = Property.Possessed(self, "ScriptTiming")
+            ? (Property.Get(self, "ScriptTiming") + 500) / 1000
+            : 20;
+        local now = 0;
+        try { now = message().time / 1000; } catch (e) { now = Engine.SimTime() / 1000; }
+        local stale = [];
+        foreach (link in Link.GetAll("AIAwareness", self))
+        {
+            if (!Object.InheritsFrom(LinkDest(link), "Avatar"))
+                continue;
+            local contact = LinkTools.LinkGetData(link, "Time Last Contact");
+            if (contact != null && now - contact / 1000 > seconds)
+                stale.append(link);
+        }
+        foreach (link in stale)
+            Link.Destroy(link);
+
+        if (!IsDataSet("AwarenessTimer"))
+            SetData("AwarenessTimer", SetOneShotTimer("UpdateAwareness", 2.0));
     }
 
     function OnAlertness()
     {
-        if (IsDataSet("CamOff"))
+        if (Object.HasMetaProperty(self, "M-AI-Stasis"))
             return;
-        local lvl = message().level;
-        if (lvl >= 3 && !IsDataSet("Alarming"))
+
+        local level = message().level;
+        if (level == eAIScriptAlertLevel.kHighAlert)
         {
-            SetData("Alarming", 1);
-            T2BroadcastControl(self, "TurnOn");
-            SetOneShotTimer("Update", 2.0);
+            if (!IsDataSet("AlarmActive"))
+            {
+                SetData("AlarmActive", true);
+                BroadcastAlert(true);
+            }
+            UpdateAwareness();
         }
-        else if (lvl <= 1 && IsDataSet("Alarming"))
+        else if (message().oldLevel == eAIScriptAlertLevel.kHighAlert || IsDataSet("AlarmActive"))
         {
-            ClearData("Alarming");
-            T2BroadcastControl(self, "TurnOff");
+            ReleaseAlarm();
         }
+        SetModel(level + 1);
     }
 
     function OnTimer()
     {
-        if (message().name != "Update" || IsDataSet("CamOff"))
-            return;
-        if (AI.GetAlertLevel(self) >= 3)
+        if (message().name == "UpdateAwareness")
         {
-            SetOneShotTimer("Update", 2.0);
-        }
-        else if (IsDataSet("Alarming"))
-        {
-            ClearData("Alarming");
-            T2BroadcastControl(self, "TurnOff");
+            ClearData("AwarenessTimer");
+            UpdateAwareness();
         }
     }
 
-    function OnTurnOff() { SetCameraEnabled(false); }
-    function OnTurnOn() { SetCameraEnabled(true); }
-    function OnSlain() { SetCameraEnabled(false); }
-}
-
-class CameraAlert2 extends CameraAlert {}
-
-class TurretAlert extends SqRootScript
-{
-    function SetTurretAwake(awake)
+    function OnTurnOn()
     {
-        if (awake)
+        if (!Object.HasMetaProperty(self, "M-AI-Stasis"))
+            return;
+        if (Property.Possessed(self, "AI_Mode") && Property.Get(self, "AI_Mode") == eAIMode.kAIM_Asleep)
+            Property.SetSimple(self, "AI_Mode", eAIMode.kAIM_Normal);
+        SetModel(1);
+        Object.RemoveMetaProperty(self, "M-AI-Stasis");
+        T2TweqControl(self, eTweqType.kTweqTypeJoints, eTweqDo.kTweqDoActivate);
+        T2TweqControl(self, eTweqType.kTweqTypeModels, eTweqDo.kTweqDoActivate);
+    }
+
+    function OnTurnOff()
+    {
+        if (Object.HasMetaProperty(self, "M-AI-Stasis"))
+            return;
+        Object.AddMetaProperty(self, "M-AI-Stasis");
+        StopAwarenessTimer();
+        ClearData("AlarmActive");
+        SetModel(5);
+        Property.Set(self, "AI_Alertness", "Level", eAIScriptAlertLevel.kNoAlert);
+        local awareness = [];
+        foreach (link in Link.GetAll("AIAwareness", self))
+            awareness.append(link);
+        foreach (link in awareness)
+            Link.Destroy(link);
+        Property.SetSimple(self, "AI_Mode", eAIMode.kAIM_Asleep);
+        T2TweqControl(self, eTweqType.kTweqTypeJoints, eTweqDo.kTweqDoHalt);
+        T2TweqControl(self, eTweqType.kTweqTypeModels, eTweqDo.kTweqDoHalt);
+        Sound.HaltSpeech(self);
+        BroadcastAlert(false);
+    }
+
+    function OnSlain()
+    {
+        Sound.HaltSpeech(self);
+        if (deactivateOnSlain)
         {
-            if (Object.Exists("M-AI-Stasis") && Object.HasMetaProperty(self, "M-AI-Stasis"))
-                Object.RemoveMetaProperty(self, "M-AI-Stasis");
-            Property.Set(self, "AI_AlertCap", "Max level", 3);
-            T2TweqControl(self, eTweqType.kTweqTypeJoints, eTweqDo.kTweqDoActivate);
-            local dur = T2GetTimingSec(self, 0.0);
-            if (dur > 0.0)
-                SetOneShotTimer("SleepTimer", dur);
+            SetModel(0);
+            ReleaseAlarm();
         }
         else
         {
-            AI.ClearAlertness(self);
-            Property.Set(self, "AI_AlertCap", "Max level", 0);
-            if (Object.Exists("M-AI-Stasis") && !Object.HasMetaProperty(self, "M-AI-Stasis"))
-                Object.AddMetaProperty(self, "M-AI-Stasis");
-            T2TweqControl(self, eTweqType.kTweqTypeJoints, eTweqDo.kTweqDoHalt);
-            Sound.HaltSpeech(self);
+            StopAwarenessTimer();
+            ClearData("AlarmActive");
+        }
+    }
+}
+
+class CameraAlert2 extends CameraAlert
+{
+    deactivateOnSlain = false;
+}
+
+class TurretAlert extends SqRootScript
+{
+    function SetAlertCap(level)
+    {
+        Property.Set(self, "AI_AlertCap", "Min level", level);
+        Property.Set(self, "AI_AlertCap", "Max level", level);
+    }
+
+    function Sleep()
+    {
+        if (Property.Possessed(self, "AI_Mode") && Property.Get(self, "AI_Mode") != eAIMode.kAIM_Dead)
+            Property.SetSimple(self, "AI_Mode", eAIMode.kAIM_Asleep);
+        T2TweqControl(self, eTweqType.kTweqTypeJoints, eTweqDo.kTweqDoHalt);
+    }
+
+    function OnBeginScript()
+    {
+        if (!IsDataSet("Initialized"))
+        {
+            SetData("Initialized", true);
+            Sleep();
         }
     }
 
-    function OnTurnOn() { SetTurretAwake(true); }
-    function OnTurnOff() { SetTurretAwake(false); }
-    function OnSlain() { SetTurretAwake(false); }
+    function OnTurnOn()
+    {
+        local source = message().from;
+        if (source != 0 && !Link.AnyExist("ScriptParams", self, source))
+            Link.Create("ScriptParams", self, source);
+
+        SetAlertCap(eAIScriptAlertLevel.kHighAlert);
+        if (Property.Possessed(self, "AI_Mode") && Property.Get(self, "AI_Mode") == eAIMode.kAIM_Asleep)
+            Property.SetSimple(self, "AI_Mode", eAIMode.kAIM_Normal);
+        T2TweqControl(self, eTweqType.kTweqTypeJoints, eTweqDo.kTweqDoActivate);
+    }
+
+    function OnTurnOff()
+    {
+        local source = message().from;
+        if (source != 0)
+        {
+            local reqs = [];
+            foreach (link in Link.GetAll("ScriptParams", self, source))
+                reqs.append(link);
+            foreach (link in reqs)
+                Link.Destroy(link);
+        }
+        if (Link.AnyExist("ScriptParams", self))
+            return;
+
+        SetAlertCap(eAIScriptAlertLevel.kNoAlert);
+        if (IsDataSet("SleepTimer"))
+            KillTimer(GetData("SleepTimer"));
+        SetData("SleepTimer", SetOneShotTimer("Sleep", 2.0));
+    }
 
     function OnTimer()
     {
-        if (message().name == "SleepTimer")
-            SetTurretAwake(false);
+        if (message().name != "Sleep")
+            return;
+        ClearData("SleepTimer");
+        if (Property.Possessed(self, "AI_AlertCap") &&
+            Property.Get(self, "AI_AlertCap", "Max level") == eAIScriptAlertLevel.kNoAlert)
+            Sleep();
+    }
+
+    function OnSlain()
+    {
+        if (IsDataSet("SleepTimer"))
+        {
+            KillTimer(GetData("SleepTimer"));
+            ClearData("SleepTimer");
+        }
+        Sound.HaltSpeech(self);
     }
 }
 
@@ -863,6 +991,7 @@ class TransformLock extends SqRootScript
     {
         T2TweqControl(self, eTweqType.kTweqTypeModels, eTweqDo.kTweqDoActivate);
         T2TweqControl(self, eTweqType.kTweqTypeJoints, eTweqDo.kTweqDoActivate);
+        Property.Set(self, "KeyDst", "RegionMask", 0);
         Sound.PlayEnvSchema(self, "Event Acquire", self, 0, 0);
     }
 }
@@ -1561,10 +1690,30 @@ class Instrument extends SqRootScript
 {
     function PlayInstrument(fromInv)
     {
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (aborted)
+            return;
+
         local frobber = 0;
         try { frobber = message().Frobber; } catch (e) {}
         if (frobber == 0 || !Object.Exists(frobber))
             frobber = T2FindPlayer();
+
+        if (fromInv)
+        {
+            local now = GetTime();
+            if (IsDataSet("LastUse") && GetData("LastUse") == now)
+                return;
+            SetData("LastUse", now);
+
+            if (Object.InheritsFrom(self, "SignalWhistle") && Object.Exists("use_birdcall"))
+            {
+                if (!Sound.PlaySchemaAtObject(self, "use_birdcall", frobber))
+                    Sound.PlaySchemaAmbient(self, "use_birdcall");
+                return;
+            }
+        }
 
         local loc = fromInv ? eEnvSoundLoc.kEnvSoundAmbient : eEnvSoundLoc.kEnvSoundAtObjLoc;
         local played = false;
@@ -1665,6 +1814,15 @@ class ReactsNoisemakers extends SqRootScript
 class SlayHaltSpeech extends SqRootScript
 {
     function OnSlain() { Sound.HaltSpeech(self); }
+}
+
+class NoPingBack extends SqRootScript
+{
+    function OnAIModeChange()
+    {
+        if (message().mode == eAIMode.kAIM_Dead && Object.Exists("NoPingBack") && !Object.HasMetaProperty(self, "NoPingBack"))
+            Object.AddMetaProperty(self, "NoPingBack");
+    }
 }
 
 class Phantom extends SqRootScript

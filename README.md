@@ -53,11 +53,25 @@ Run the binary with no arguments:
 Requires Rust (`cargo` / `rustc`). Zero C `-dev` dependencies required:
 
 ```bash
-cd t2-re-impatient-installer
 cargo build --release
 ```
 
 On Windows, cross-compilation from Linux is also supported via `cargo-xwin` or GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
+
+---
+
+## Changelog
+
+### v1.0.0-beta.1
+- Initial cross-platform Rust GUI + CLI release of **t2-re-impatient-installer** for Windows and Linux (`--cli`, `--verify-only`, Steam & GOG auto-detection, static `ffmpeg` download fallback).
+- Full *Thief II: The Metal Age* asset pipeline: `RES/*.crf`, `miss1..16.mis`, `dark.gam`, `cam_mod.ini`/`PATCH`/`MODS`/`dbmods` support, `.dds` -> PNG texture conversion, VP9/Opus `.webm` cutscene transcoding, Remastered title logo badge + briefing artwork mission thumbnails, and Remaster Tier 1-3 asset unshadowing (`bj_body1.wav`, fonts, UI strings, HD models, `.osm` removal).
+- Embedded 64-bit Squirrel campaign compatibility suite (`T2_Gen.nut`, `T2_Fixes.nut`, `T2_DiffFix.nut`, `T2_MissCommon.nut`, Missions 1-16 modules), `TrapFlags`-aware trap replacements, dynamic `92_fix_trapflags.dml` generation, water/gaslight/healing potion/instrument/camera/turret/switch/mine/corpse/clock fixes, `+Receptron` leak upgrade (`++Receptron`), `DiffDestroy` deferral, and T1 achievement isolation.
+
+---
+
+## AI Notice
+
+This project, its compatibility scripts, and its documentation were created with AI assistance; the maintainer reviews and playtests all output.
 
 ---
 
