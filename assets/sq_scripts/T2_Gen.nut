@@ -1827,20 +1827,82 @@ class NoPingBack extends SqRootScript
 
 class Phantom extends SqRootScript
 {
+    function CancelFadeTimer()
+    {
+        if (IsDataSet("Timer"))
+        {
+            KillTimer(GetData("Timer"));
+            ClearData("Timer");
+        }
+    }
+
     function OnMessage()
     {
         local msg = message().message;
         if (msg == "PhantomBegin")
         {
-            SetData("OrigLoc", Object.Position(self));
-            SetData("OrigFac", Object.Facing(self));
-            Property.SetSimple(self, "RenderAlpha", 0.5);
+            if (Link.AnyExist("Route", self))
+            {
+                local dest = LinkDest(Link.GetOne("Route", self));
+                if (dest != 0 && Object.Exists(dest))
+                    Object.Teleport(self, vector(0.0, 0.0, 0.0), vector(0.0, 0.0, 0.0), dest);
+            }
+            else if (Property.Possessed(self, "AI_IdleOrgn"))
+            {
+                local loc = Property.Get(self, "AI_IdleOrgn", "Original Location");
+                local fac = Property.Get(self, "AI_IdleOrgn", "Original Facing").tofloat();
+                Object.Teleport(self, loc, vector(0.0, 0.0, fac));
+            }
+
+            Property.SetSimple(self, "HasRefs", true);
+            Property.SetSimple(self, "RenderAlpha", 0.0);
+            CancelFadeTimer();
+            SetData("Timer", SetOneShotTimer("In", 0.0));
         }
         else if (msg == "PhantomEnd")
         {
-            Property.SetSimple(self, "RenderAlpha", 1.0);
-            if (IsDataSet("OrigLoc") && IsDataSet("OrigFac"))
-                Object.Teleport(self, GetData("OrigLoc"), GetData("OrigFac"));
+            CancelFadeTimer();
+            SetData("Timer", SetOneShotTimer("Out", 0.0));
+        }
+    }
+
+    function OnTimer()
+    {
+        local nm = message().name;
+        if (nm != "In" && nm != "Out")
+            return;
+
+        ClearData("Timer");
+        local alpha = Property.Possessed(self, "RenderAlpha")
+            ? Property.Get(self, "RenderAlpha").tofloat()
+            : 0.0;
+        local step = 0.05; // 0.5 alpha over 1.0s at 0.1s ticks
+
+        if (nm == "Out")
+        {
+            if (alpha > 0.0)
+            {
+                local nextA = alpha - step;
+                if (nextA < 0.0)
+                    nextA = 0.0;
+                Property.SetSimple(self, "RenderAlpha", nextA);
+                SetData("Timer", SetOneShotTimer("Out", 0.1));
+            }
+            else
+            {
+                Property.SetSimple(self, "HasRefs", false);
+            }
+        }
+        else if (nm == "In")
+        {
+            if (alpha < 0.5)
+            {
+                local nextA = alpha + step;
+                if (nextA > 0.5)
+                    nextA = 0.5;
+                Property.SetSimple(self, "RenderAlpha", nextA);
+                SetData("Timer", SetOneShotTimer("In", 0.1));
+            }
         }
     }
 }

@@ -62,6 +62,9 @@ On Windows, cross-compilation from Linux is also supported via `cargo-xwin` or G
 
 ## Changelog
 
+### v1.0.0-beta.2
+- Fixed `Phantom` (*Trail of Blood*) visibility and fade-in/out lifecycle to match retail Thief II `gen.osm`: `PhantomBegin` teleports via `Route` or `AI_IdleOrgn`, enables `HasRefs`, and smoothly fades `RenderAlpha` `0.0` -> `0.5`; `PhantomEnd` fades `0.5` -> `0.0` and clears `HasRefs`.
+
 ### v1.0.0-beta.1
 - Initial cross-platform Rust GUI + CLI release of **t2-re-impatient-installer** for Windows and Linux (`--cli`, `--verify-only`, Steam & GOG auto-detection, static `ffmpeg` download fallback).
 - Full *Thief II: The Metal Age* asset pipeline: `RES/*.crf`, `miss1..16.mis`, `dark.gam`, `cam_mod.ini`/`PATCH`/`MODS`/`dbmods` support, `.dds` -> PNG texture conversion, VP9/Opus `.webm` cutscene transcoding, Remastered title logo badge + briefing artwork mission thumbnails, and Remaster Tier 1-3 asset unshadowing (`bj_body1.wav`, fonts, UI strings, HD models, `.osm` removal).
