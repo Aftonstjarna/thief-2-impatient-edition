@@ -41,8 +41,9 @@ pub fn dds_to_png(dds_bytes: &[u8]) -> Result<Vec<u8>, String> {
         let a_mask = u32_le(dds_bytes, 104);
 
         let is_uncompressed_rgb = (pf_flags & 0x40) != 0 && (pf_flags & 0x04) == 0;
-        if is_uncompressed_rgb && bpp == 32 && width > 0 && height > 0 {
-            let expected = (width as usize) * (height as usize) * 4;
+        if is_uncompressed_rgb && (bpp == 24 || bpp == 32) && width > 0 && height > 0 {
+            let bytes_per_pixel = (bpp / 8) as usize;
+            let expected = (width as usize) * (height as usize) * bytes_per_pixel;
             let pixels = &dds_bytes[128..];
             if pixels.len() < expected {
                 return Err(format!(
@@ -55,8 +56,8 @@ pub fn dds_to_png(dds_bytes: &[u8]) -> Result<Vec<u8>, String> {
             }
             let has_alpha = (pf_flags & 0x01) != 0 && a_mask != 0;
             let mut rgba = Vec::with_capacity(expected);
-            for chunk in pixels[..expected].chunks_exact(4) {
-                let px = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for chunk in pixels[..expected].chunks_exact(bytes_per_pixel) {
+                let px = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], if bytes_per_pixel == 4 { chunk[3] } else { 0 }]);
                 rgba.push(extract_channel(px, r_mask));
                 rgba.push(extract_channel(px, g_mask));
                 rgba.push(extract_channel(px, b_mask));
