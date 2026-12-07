@@ -40,6 +40,25 @@ pub fn dds_to_png(dds_bytes: &[u8]) -> Result<Vec<u8>, String> {
         let b_mask = u32_le(dds_bytes, 100);
         let a_mask = u32_le(dds_bytes, 104);
 
+        // Support case where compressed DXT frame size differs DXT stored 4x4 blocks.
+        // Decode stored size then crop to frame size.
+        // Technically also TXT10 BC1-3 but those aren't used in FMs
+        if pf_flags & 0x04 != 0
+            && matches!(&dds_bytes[84..88], b"DXT1" | b"DXT3" | b"DXT5")
+            && width > 0 && height > 0 && (width % 4 != 0 || height % 4 != 0)
+        {
+            let padded_width = width.checked_add(3).ok_or("DDS width overflow")? & !3;
+            let padded_height = height.checked_add(3).ok_or("DDS height overflow")? & !3;
+            let mut padded = dds_bytes.to_vec();
+            padded[12..16].copy_from_slice(&padded_height.to_le_bytes());
+            padded[16..20].copy_from_slice(&padded_width.to_le_bytes());
+            let decoded = image::load_from_memory_with_format(&padded, ImageFormat::Dds)
+                .map_err(|e| format!("DDS decode failed: {}", e))?
+                .to_rgba8();
+            let cropped = image::imageops::crop_imm(&decoded, 0, 0, width, height).to_image();
+            return encode_rgba_png(width, height, cropped.as_raw());
+        }
+
         let is_uncompressed_rgb = (pf_flags & 0x40) != 0 && (pf_flags & 0x04) == 0;
         if is_uncompressed_rgb && (bpp == 24 || bpp == 32) && width > 0 && height > 0 {
             let bytes_per_pixel = (bpp / 8) as usize;
@@ -200,6 +219,40 @@ pub fn resize_png_to_thumb(img_bytes: &[u8], is_pcx: bool) -> Result<Vec<u8>, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_dxt_partial_edge_blocks() {
+        let mut dds = vec![0u8; 128];
+        dds[0..4].copy_from_slice(b"DDS ");
+        dds[4..8].copy_from_slice(&124u32.to_le_bytes());
+        dds[8..12].copy_from_slice(&0x1007u32.to_le_bytes());
+        dds[12..16].copy_from_slice(&5u32.to_le_bytes());
+        dds[16..20].copy_from_slice(&5u32.to_le_bytes());
+        dds[76..80].copy_from_slice(&32u32.to_le_bytes());
+        dds[80..84].copy_from_slice(&4u32.to_le_bytes());
+        dds[84..88].copy_from_slice(b"DXT1");
+
+        // 4 blocks
+        for color in [
+            0b11111_000000_00000u16, // red
+            0b00000_111111_00000,    // green
+            0b00000_000000_11111,    // blue
+            0b11111_111111_11111,    // white
+        ] {
+            dds.extend_from_slice(&color.to_le_bytes());
+            dds.extend_from_slice(&0u16.to_le_bytes());
+            dds.extend_from_slice(&[0; 4]);
+        }
+
+        let png = dds_to_png(&dds).unwrap();
+
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (5, 5));
+        assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(img.get_pixel(4, 0).0, [0, 255, 0, 255]);
+        assert_eq!(img.get_pixel(0, 4).0, [0, 0, 255, 255]);
+        assert_eq!(img.get_pixel(4, 4).0, [255, 255, 255, 255]);
+    }
 
     #[test]
     fn test_uncompressed_bgra_dds_to_png() {
