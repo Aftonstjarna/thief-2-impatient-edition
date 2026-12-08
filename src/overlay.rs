@@ -24,18 +24,26 @@ pub static OVERLAY_DMLS: &[OverlayFile] = &[
     OverlayFile { kpf_path: "dbmods/miss4.mis/90_fix_diffdestr.dml", bytes: include_bytes!("../assets/dbmods/miss4.mis/90_fix_diffdestr.dml") },
     OverlayFile { kpf_path: "dbmods/miss5.mis/90_fix_diffdestr.dml", bytes: include_bytes!("../assets/dbmods/miss5.mis/90_fix_diffdestr.dml") },
     OverlayFile { kpf_path: "dbmods/miss6.mis/90_fix_diffdestr.dml", bytes: include_bytes!("../assets/dbmods/miss6.mis/90_fix_diffdestr.dml") },
+    OverlayFile { kpf_path: "dbmods/miss6.mis/96_t2_eaves_rooms.dml", bytes: include_bytes!("../assets/dbmods/miss6.mis/96_t2_eaves_rooms.dml") },
     OverlayFile { kpf_path: "dbmods/miss7.mis/90_fix_diffdestr.dml", bytes: include_bytes!("../assets/dbmods/miss7.mis/90_fix_diffdestr.dml") },
     OverlayFile { kpf_path: "dbmods/miss8.mis/90_fix_diffdestr.dml", bytes: include_bytes!("../assets/dbmods/miss8.mis/90_fix_diffdestr.dml") },
     OverlayFile { kpf_path: "dbmods/miss9.mis/90_fix_diffdestr.dml", bytes: include_bytes!("../assets/dbmods/miss9.mis/90_fix_diffdestr.dml") },
     OverlayFile { kpf_path: "dbmods/miss10.mis/90_fix_diffdestr.dml", bytes: include_bytes!("../assets/dbmods/miss10.mis/90_fix_diffdestr.dml") },
     OverlayFile { kpf_path: "dbmods/miss10.mis/95_undo_t1_ach.dml", bytes: include_bytes!("../assets/dbmods/miss10.mis/95_undo_t1_ach.dml") },
+    OverlayFile { kpf_path: "dbmods/miss10.mis/96_t2_water_opacity.dml", bytes: include_bytes!("../assets/dbmods/miss10.mis/96_t2_water_opacity.dml") },
     OverlayFile { kpf_path: "dbmods/miss11.mis/90_fix_diffdestr.dml", bytes: include_bytes!("../assets/dbmods/miss11.mis/90_fix_diffdestr.dml") },
+    OverlayFile { kpf_path: "dbmods/miss11.mis/96_t2_sky_fix.dml", bytes: include_bytes!("../assets/dbmods/miss11.mis/96_t2_sky_fix.dml") },
     OverlayFile { kpf_path: "dbmods/miss12.mis/90_fix_diffdestr.dml", bytes: include_bytes!("../assets/dbmods/miss12.mis/90_fix_diffdestr.dml") },
     OverlayFile { kpf_path: "dbmods/miss13.mis/90_fix_diffdestr.dml", bytes: include_bytes!("../assets/dbmods/miss13.mis/90_fix_diffdestr.dml") },
     OverlayFile { kpf_path: "dbmods/miss14.mis/90_fix_diffdestr.dml", bytes: include_bytes!("../assets/dbmods/miss14.mis/90_fix_diffdestr.dml") },
     OverlayFile { kpf_path: "dbmods/miss15.mis/90_fix_diffdestr.dml", bytes: include_bytes!("../assets/dbmods/miss15.mis/90_fix_diffdestr.dml") },
     OverlayFile { kpf_path: "dbmods/miss16.mis/90_fix_diffdestr.dml", bytes: include_bytes!("../assets/dbmods/miss16.mis/90_fix_diffdestr.dml") },
     OverlayFile { kpf_path: "dbmods/miss16.mis/95_undo_t1_ach.dml", bytes: include_bytes!("../assets/dbmods/miss16.mis/95_undo_t1_ach.dml") },
+];
+
+pub static OVERLAY_MATERIALS: &[OverlayFile] = &[
+    OverlayFile { kpf_path: "fam/WATERHW/blin.mtl", bytes: include_bytes!("../assets/fam/WATERHW/blin.mtl") },
+    OverlayFile { kpf_path: "fam/WATERHW/blout.mtl", bytes: include_bytes!("../assets/fam/WATERHW/blout.mtl") },
 ];
 
 pub static OVERLAY_META: &[OverlayFile] = &[

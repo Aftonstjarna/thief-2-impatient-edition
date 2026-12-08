@@ -8,7 +8,7 @@ mod gui;
 mod imgconv;
 mod overlay;
 
-use builder::{build_thief2_kpf, verify_kpf, BuildConfig};
+use builder::{build_thief2_kpf, verify_kpf, BuildConfig, BuildOptions};
 use clap::Parser;
 use detect::{detect_remaster_install, detect_t2_install, inspect_remaster_dir, inspect_t2_dir};
 use ffmpeg::{download_ffmpeg, find_ffmpeg};
@@ -140,11 +140,13 @@ fn run_cli(args: Cli) -> Result<(), String> {
         remaster_dir: rem_dir,
         output_kpf,
         ffmpeg_path: ff,
-        skip_movies: args.skip_movies,
-        include_t2fix: !args.no_t2fix,
-        unshadow_tier1: !args.no_tier1,
-        unshadow_tier2: !args.no_tier2,
-        clean_tier3: !args.no_tier3,
+        options: BuildOptions {
+            skip_movies: args.skip_movies,
+            include_t2fix: !args.no_t2fix,
+            unshadow_tier1: !args.no_tier1,
+            unshadow_tier2: !args.no_tier2,
+            clean_tier3: !args.no_tier3,
+        },
     };
 
     let rep = build_thief2_kpf(&cfg, |frac, msg| {

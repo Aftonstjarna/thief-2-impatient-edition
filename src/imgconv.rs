@@ -42,7 +42,10 @@ pub fn dds_to_png(dds_bytes: &[u8]) -> Result<Vec<u8>, String> {
 
         let is_uncompressed_rgb = (pf_flags & 0x40) != 0 && (pf_flags & 0x04) == 0;
         if is_uncompressed_rgb && bpp == 32 && width > 0 && height > 0 {
-            let expected = (width as usize) * (height as usize) * 4;
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "DDS dimensions overflow".to_string())?;
             let pixels = &dds_bytes[128..];
             if pixels.len() < expected {
                 return Err(format!(
@@ -55,8 +58,8 @@ pub fn dds_to_png(dds_bytes: &[u8]) -> Result<Vec<u8>, String> {
             }
             let has_alpha = (pf_flags & 0x01) != 0 && a_mask != 0;
             let mut rgba = Vec::with_capacity(expected);
-            for chunk in pixels[..expected].chunks_exact(4) {
-                let px = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for &chunk in pixels[..expected].as_chunks::<4>().0 {
+                let px = u32::from_le_bytes(chunk);
                 rgba.push(extract_channel(px, r_mask));
                 rgba.push(extract_channel(px, g_mask));
                 rgba.push(extract_channel(px, b_mask));
@@ -100,8 +103,12 @@ pub fn decode_pcx_to_rgba(pcx: &[u8]) -> Result<RgbaImage, String> {
         return Err("Invalid PCX dimensions".into());
     }
 
-    let scanline_bytes = nplanes * bytes_per_line;
-    let total_decoded = scanline_bytes * height;
+    let scanline_bytes = nplanes
+        .checked_mul(bytes_per_line)
+        .ok_or_else(|| "PCX dimensions overflow".to_string())?;
+    let total_decoded = scanline_bytes
+        .checked_mul(height)
+        .ok_or_else(|| "PCX dimensions overflow".to_string())?;
     let mut decoded = Vec::with_capacity(total_decoded);
     let mut pos = 128usize;
 
@@ -136,8 +143,8 @@ pub fn decode_pcx_to_rgba(pcx: &[u8]) -> Result<RgbaImage, String> {
         let pal = &pcx[pcx.len() - 768..];
         for y in 0..height {
             let row = &decoded[y * scanline_bytes..];
-            for x in 0..width {
-                let idx = row[x] as usize * 3;
+            for (x, &pix) in row.iter().enumerate().take(width) {
+                let idx = pix as usize * 3;
                 img.put_pixel(
                     x as u32,
                     y as u32,
@@ -280,5 +287,26 @@ mod tests {
         assert_eq!(dec.get_pixel(0, 93).0, [0, 0, 0, 255]);
         assert_eq!(dec.get_pixel(346, 93).0, [0, 0, 0, 255]);
         assert_eq!(dec.get_pixel(173, 93).0, [220, 180, 90, 255]);
+    }
+
+    #[test]
+    fn test_dds_and_pcx_reject_overflowing_headers() {
+        let mut dds = vec![0u8; 128];
+        dds[0..4].copy_from_slice(b"DDS ");
+        dds[4..8].copy_from_slice(&124u32.to_le_bytes());
+        dds[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        dds[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        dds[80..84].copy_from_slice(&0x40u32.to_le_bytes());
+        dds[88..92].copy_from_slice(&32u32.to_le_bytes());
+        assert!(dds_to_png(&dds).is_err());
+
+        let mut pcx = vec![0u8; 128];
+        pcx[0] = 0x0A;
+        pcx[2] = 0;
+        pcx[3] = 8;
+        pcx[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+        pcx[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+        pcx[65] = 1;
+        assert!(decode_pcx_to_rgba(&pcx).is_err());
     }
 }

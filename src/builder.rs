@@ -2,7 +2,7 @@ use crate::detect::{find_ci_path, T2_MISSION_NUMS};
 use crate::dml::patch_dml_content;
 use crate::ffmpeg::{convert_movies_parallel, extract_mission_thumbs_only, MovieJob};
 use crate::imgconv::{dds_to_png, make_campaign_image_png, resize_png_to_thumb};
-use crate::overlay::{OVERLAY_DMLS, OVERLAY_META, OVERLAY_SCRIPTS, STOCK_DARK_GAM_DML};
+use crate::overlay::{OVERLAY_DMLS, OVERLAY_MATERIALS, OVERLAY_META, OVERLAY_SCRIPTS, STOCK_DARK_GAM_DML};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -13,16 +13,33 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 #[derive(Clone, Debug)]
-pub struct BuildConfig {
-    pub t2_dir: PathBuf,
-    pub remaster_dir: PathBuf,
-    pub output_kpf: PathBuf,
-    pub ffmpeg_path: Option<PathBuf>,
+pub struct BuildOptions {
     pub skip_movies: bool,
     pub include_t2fix: bool,
     pub unshadow_tier1: bool,
     pub unshadow_tier2: bool,
     pub clean_tier3: bool,
+}
+
+impl Default for BuildOptions {
+    fn default() -> Self {
+        Self {
+            skip_movies: false,
+            include_t2fix: true,
+            unshadow_tier1: true,
+            unshadow_tier2: true,
+            clean_tier3: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BuildConfig {
+    pub t2_dir: PathBuf,
+    pub remaster_dir: PathBuf,
+    pub output_kpf: PathBuf,
+    pub ffmpeg_path: Option<PathBuf>,
+    pub options: BuildOptions,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -341,30 +358,194 @@ pub fn is_official_t2_dml(low: &str) -> bool {
     false
 }
 
-pub fn build_thief2_kpf<F: FnMut(f32, &str) + Send>(
-    cfg: &BuildConfig,
-    mut on_progress: F,
-) -> Result<VerificationReport, String> {
-    on_progress(0.02, "Indexing Nightdive Remaster archives...");
-    let thief_cat = load_kpf_catalog(find_ci_path(&cfg.remaster_dir, &["thief.kpf"]));
-    let thiefee_cat = load_kpf_catalog(find_ci_path(&cfg.remaster_dir, &["thiefee.kpf"]));
-    let mods_thiefee_cat = load_kpf_catalog(find_ci_path(&cfg.remaster_dir, &["mods", "thiefee.kpf"]));
+struct RemasterCatalogs {
+    thief: HashMap<String, (u64, u32)>,
+    thiefee: HashMap<String, (u64, u32)>,
+    mods_thiefee: HashMap<String, (u64, u32)>,
+}
 
-    on_progress(0.08, "Collecting Thief II CRFs, missions, and patches...");
-    let mut entries: BTreeMap<String, StagedEntry> = BTreeMap::new();
+impl RemasterCatalogs {
+    fn load(remaster_dir: &Path) -> Self {
+        Self {
+            thief: load_kpf_catalog(find_ci_path(remaster_dir, &["thief.kpf"])),
+            thiefee: load_kpf_catalog(find_ci_path(remaster_dir, &["thiefee.kpf"])),
+            mods_thiefee: load_kpf_catalog(find_ci_path(remaster_dir, &["mods", "thiefee.kpf"])),
+        }
+    }
+}
 
-    // 1. Base RES/*.crf (patch.crf last among RES CRFs)
-    if let Some(res_dir) = find_ci_path(&cfg.t2_dir, &["RES"]) {
+fn stage_memory(entries: &mut BTreeMap<String, StagedEntry>, canon_path: impl Into<String>, bytes: Vec<u8>) {
+    let canon_path = canon_path.into();
+    entries.insert(
+        canon_path.to_ascii_lowercase(),
+        StagedEntry {
+            canon_path,
+            src: SourceEntry::Memory(bytes),
+        },
+    );
+}
+
+fn stage_disk(entries: &mut BTreeMap<String, StagedEntry>, canon_path: impl Into<String>, path: PathBuf) {
+    let canon_path = canon_path.into();
+    entries.insert(
+        canon_path.to_ascii_lowercase(),
+        StagedEntry {
+            canon_path,
+            src: SourceEntry::Disk(path),
+        },
+    );
+}
+
+fn is_ext_ci(path: &Path, ext: &str) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+#[derive(Copy, Clone)]
+enum DropTier {
+    Always,
+    Tier1,
+    Tier2,
+    Tier3,
+}
+
+impl DropTier {
+    fn is_enabled(self, opts: &BuildOptions) -> bool {
+        match self {
+            DropTier::Always => true,
+            DropTier::Tier1 => opts.unshadow_tier1,
+            DropTier::Tier2 => opts.unshadow_tier2,
+            DropTier::Tier3 => opts.clean_tier3,
+        }
+    }
+}
+
+type DropPredicate =
+    fn(&str, &SourceEntry, &RemasterCatalogs, &mut HashMap<PathBuf, ZipArchive<File>>) -> bool;
+
+struct DropRule {
+    tier: DropTier,
+    matches: DropPredicate,
+}
+
+fn drop_always_unsupported(
+    low: &str,
+    _src: &SourceEntry,
+    _cats: &RemasterCatalogs,
+    _opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> bool {
+    low.ends_with(".osm") || low == "sq_scripts/init.nut" || low.ends_with(".avi")
+}
+
+fn drop_tier3_junk_or_rtg(
+    low: &str,
+    src: &SourceEntry,
+    _cats: &RemasterCatalogs,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> bool {
+    is_authoring_junk(low) || is_rtg_source_mesh(low, src, opened_zips)
+}
+
+fn drop_tier3_remaster_duplicate(
+    low: &str,
+    src: &SourceEntry,
+    cats: &RemasterCatalogs,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> bool {
+    if low.ends_with(".dml") || low.ends_with(".mis") || low.ends_with(".gam") {
+        return false;
+    }
+    let Ok((sz, crc)) = src.size_and_crc(opened_zips) else {
+        return false;
+    };
+    cats.thief.get(low) == Some(&(sz, crc)) || cats.mods_thiefee.get(low) == Some(&(sz, crc))
+}
+
+fn drop_tier1_font(
+    low: &str,
+    _src: &SourceEntry,
+    cats: &RemasterCatalogs,
+    _opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> bool {
+    low.ends_with(".fon") && cats.thiefee.contains_key(low)
+}
+
+fn drop_tier1_ui_str(
+    low: &str,
+    _src: &SourceEntry,
+    cats: &RemasterCatalogs,
+    _opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> bool {
+    low.starts_with("intrface/")
+        && low.ends_with(".str")
+        && !low.contains("/miss")
+        && low != "intrface/english/debrief.str"
+        && low != "intrface/english/loadout.str"
+        && cats.thiefee.contains_key(low)
+}
+
+fn drop_tier1_book_layout(
+    low: &str,
+    _src: &SourceEntry,
+    cats: &RemasterCatalogs,
+    _opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> bool {
+    low.starts_with("books/") && low.ends_with("/bookr.bin") && cats.mods_thiefee.contains_key(low)
+}
+
+fn drop_tier1_shared_sfx(
+    low: &str,
+    _src: &SourceEntry,
+    cats: &RemasterCatalogs,
+    _opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> bool {
+    low == "snd/sfx/bj_body1.wav" && cats.thief.contains_key(low)
+}
+
+fn drop_tier2_hd_model(
+    low: &str,
+    _src: &SourceEntry,
+    cats: &RemasterCatalogs,
+    _opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> bool {
+    (low.starts_with("mesh/") || (low.starts_with("obj/") && low.ends_with(".bin")))
+        && cats.mods_thiefee.contains_key(low)
+}
+
+static DROP_RULES: &[DropRule] = &[
+    DropRule { tier: DropTier::Always, matches: drop_always_unsupported },
+    DropRule { tier: DropTier::Tier3, matches: drop_tier3_junk_or_rtg },
+    DropRule { tier: DropTier::Tier3, matches: drop_tier3_remaster_duplicate },
+    DropRule { tier: DropTier::Tier1, matches: drop_tier1_font },
+    DropRule { tier: DropTier::Tier1, matches: drop_tier1_ui_str },
+    DropRule { tier: DropTier::Tier1, matches: drop_tier1_book_layout },
+    DropRule { tier: DropTier::Tier1, matches: drop_tier1_shared_sfx },
+    DropRule { tier: DropTier::Tier2, matches: drop_tier2_hd_model },
+];
+
+fn should_drop_entry(
+    low: &str,
+    src: &SourceEntry,
+    opts: &BuildOptions,
+    cats: &RemasterCatalogs,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> bool {
+    DROP_RULES
+        .iter()
+        .any(|rule| rule.tier.is_enabled(opts) && (rule.matches)(low, src, cats, opened_zips))
+}
+
+fn stage_base_assets(
+    t2_dir: &Path,
+    entries: &mut BTreeMap<String, StagedEntry>,
+) -> Result<(), String> {
+    if let Some(res_dir) = find_ci_path(t2_dir, &["RES"]) {
         let mut crfs: Vec<PathBuf> = fs::read_dir(&res_dir)
             .map_err(|e| e.to_string())?
             .flatten()
             .map(|d| d.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("crf"))
-                    .unwrap_or(false)
-            })
+            .filter(|p| is_ext_ci(p, "crf"))
             .collect();
         crfs.sort_by_key(|p| {
             let s = p.file_stem().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -376,115 +557,78 @@ pub fn build_thief2_kpf<F: FnMut(f32, &str) + Send>(
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let pfx = crf_prefix(&stem);
-            add_zip_or_crf(&crf, pfx, matches!(stem.as_str(), "ep" | "ep2"), &mut entries)?;
+            add_zip_or_crf(&crf, crf_prefix(&stem), matches!(stem.as_str(), "ep" | "ep2"), entries)?;
         }
     }
 
-    // 2. Root loose resource directories (non-mod standard dirs)
     for dir_name in [
         "bitmap", "books", "camera", "fam", "intrface", "mesh", "motions", "obj", "pal", "snd",
         "song", "strings",
     ] {
-        if let Some(d) = find_ci_path(&cfg.t2_dir, &[dir_name]) {
-            if d.is_dir() {
-                add_loose_dir(&d, dir_name, false, &mut entries);
-            }
+        if let Some(d) = find_ci_path(t2_dir, &[dir_name]).filter(|p| p.is_dir()) {
+            add_loose_dir(&d, dir_name, false, entries);
         }
     }
 
-    // 3. Root DB & Mission files
     for root_file in ["dark.gam", "motiondb.bin"] {
-        if let Some(p) = find_ci_path(&cfg.t2_dir, &[root_file]) {
-            entries.insert(
-                root_file.to_string(),
-                StagedEntry {
-                    canon_path: root_file.to_string(),
-                    src: SourceEntry::Disk(p),
-                },
-            );
+        if let Some(p) = find_ci_path(t2_dir, &[root_file]) {
+            stage_disk(entries, root_file, p);
         }
     }
     for &m in T2_MISSION_NUMS {
         let mname = format!("miss{}.mis", m);
-        if let Some(p) = find_ci_path(&cfg.t2_dir, &[&mname]) {
-            entries.insert(
-                mname.clone(),
-                StagedEntry {
-                    canon_path: mname,
-                    src: SourceEntry::Disk(p),
-                },
-            );
+        if let Some(p) = find_ci_path(t2_dir, &[&mname]) {
+            stage_disk(entries, mname, p);
         }
     }
+    Ok(())
+}
 
-    // 4. Optional T2Fix layers
-    if cfg.include_t2fix {
-        if let Some(patch_dir) = find_ci_path(&cfg.t2_dir, &["PATCH"]) {
-            if patch_dir.is_dir() {
-                add_loose_dir(&patch_dir, "", true, &mut entries);
-            }
-        }
-        for mod_path in parse_cam_mod_paths(&cfg.t2_dir) {
-            if mod_path.is_dir() {
-                // Skip EP Thief1 folder
-                let name_low = mod_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if name_low == "ep" || name_low == "ep2" {
-                    add_loose_dir(&mod_path, "", true, &mut entries);
-                } else {
-                    add_loose_dir(&mod_path, "", false, &mut entries);
-                }
-                if let Ok(rd) = fs::read_dir(&mod_path) {
-                    for item in rd.flatten() {
-                        let ip = item.path();
-                        if ip.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("crf")).unwrap_or(false) {
-                            let _ = add_zip_or_crf(&ip, None, true, &mut entries);
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(dbmods) = find_ci_path(&cfg.t2_dir, &["dbmods"]) {
-            if dbmods.is_dir() {
-                add_loose_dir(&dbmods, "dbmods", false, &mut entries);
-            }
-        }
-        if let Some(subs) = find_ci_path(&cfg.t2_dir, &["subtitles"]) {
-            if subs.is_dir() {
-                add_loose_dir(&subs, "subtitles", false, &mut entries);
-            }
-        }
-        if let Ok(rd) = fs::read_dir(&cfg.t2_dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file() {
-                    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                        let low = fname.to_ascii_lowercase();
-                        if low.ends_with(".dml") {
-                            entries.insert(
-                                low,
-                                StagedEntry {
-                                    canon_path: fname.to_string(),
-                                    src: SourceEntry::Disk(p),
-                                },
-                            );
-                        }
-                    }
-                }
+fn stage_t2fix_layers(t2_dir: &Path, entries: &mut BTreeMap<String, StagedEntry>) {
+    if let Some(patch_dir) = find_ci_path(t2_dir, &["PATCH"]).filter(|p| p.is_dir()) {
+        add_loose_dir(&patch_dir, "", true, entries);
+    }
+
+    for mod_path in parse_cam_mod_paths(t2_dir).into_iter().filter(|p| p.is_dir()) {
+        let name_low = mod_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let skip_t1 = matches!(name_low.as_str(), "ep" | "ep2");
+        add_loose_dir(&mod_path, "", skip_t1, entries);
+        if let Ok(rd) = fs::read_dir(&mod_path) {
+            for ip in rd.flatten().map(|d| d.path()).filter(|p| is_ext_ci(p, "crf")) {
+                let _ = add_zip_or_crf(&ip, None, true, entries);
             }
         }
     }
 
-    on_progress(0.22, "Filtering, unshadowing Remaster assets, and converting textures/DMLs...");
-    let mut opened_zips: HashMap<PathBuf, ZipArchive<File>> = HashMap::new();
-    let mut filtered: BTreeMap<String, StagedEntry> = BTreeMap::new();
+    for dir_name in ["dbmods", "subtitles"] {
+        if let Some(d) = find_ci_path(t2_dir, &[dir_name]).filter(|p| p.is_dir()) {
+            add_loose_dir(&d, dir_name, false, entries);
+        }
+    }
 
-    // Capture official Thief II title logo PCX (never OldLogo/ which is Thief 1) and fallback mission map PCXs before Tier 1/2 pruning
-    let logo_pcx_bytes = entries
+    if let Ok(rd) = fs::read_dir(t2_dir) {
+        for p in rd.flatten().map(|e| e.path()).filter(|p| p.is_file()) {
+            let fname_opt = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| s.to_ascii_lowercase().ends_with(".dml"))
+                .map(str::to_string);
+            if let Some(fname) = fname_opt {
+                stage_disk(entries, fname, p);
+            }
+        }
+    }
+}
+
+fn extract_logo_pcx(
+    entries: &BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> Option<Vec<u8>> {
+    entries
         .get("intrface/english/main_1.pcx")
         .or_else(|| {
             entries
@@ -496,259 +640,190 @@ pub fn build_thief2_kpf<F: FnMut(f32, &str) + Send>(
                 })
                 .map(|(_, v)| v)
         })
-        .and_then(|e| e.src.read_bytes(&mut opened_zips).ok());
+        .and_then(|e| e.src.read_bytes(opened_zips).ok())
+}
+
+fn filter_and_transform_entries(
+    entries: BTreeMap<String, StagedEntry>,
+    opts: &BuildOptions,
+    cats: &RemasterCatalogs,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> Result<BTreeMap<String, StagedEntry>, String> {
+    let mut filtered: BTreeMap<String, StagedEntry> = BTreeMap::new();
 
     for (low, item) in entries {
-        // Always strip 32-bit .osm binaries, sq_scripts/init.nut, and .avi (handled via ffmpeg below)
-        if low.ends_with(".osm") || low == "sq_scripts/init.nut" || low.ends_with(".avi") {
+        if should_drop_entry(&low, &item.src, opts, cats, opened_zips) {
             continue;
         }
-        if cfg.clean_tier3 {
-            if is_authoring_junk(&low) || is_rtg_source_mesh(&low, &item.src, &mut opened_zips) {
-                continue;
-            }
-            if !low.ends_with(".dml") && !low.ends_with(".mis") && !low.ends_with(".gam") {
-                if let Ok((sz, crc)) = item.src.size_and_crc(&mut opened_zips) {
-                    if thief_cat.get(&low) == Some(&(sz, crc))
-                        || mods_thiefee_cat.get(&low) == Some(&(sz, crc))
-                    {
-                        continue;
-                    }
-                }
-            }
-        }
-
-        if cfg.unshadow_tier1 {
-            if low.ends_with(".fon") && thiefee_cat.contains_key(&low) {
-                continue;
-            }
-            if low.starts_with("intrface/")
-                && low.ends_with(".str")
-                && !low.contains("/miss")
-                && thiefee_cat.contains_key(&low)
-                && low != "intrface/english/debrief.str"
-                && low != "intrface/english/loadout.str"
-            {
-                continue;
-            }
-            if low.starts_with("books/") && low.ends_with("/bookr.bin") && mods_thiefee_cat.contains_key(&low) {
-                continue;
-            }
-            if low == "snd/sfx/bj_body1.wav" && thief_cat.contains_key(&low) {
-                continue;
-            }
-        }
-
-        if cfg.unshadow_tier2 {
-            if (low.starts_with("mesh/") || (low.starts_with("obj/") && low.ends_with(".bin")))
-                && mods_thiefee_cat.contains_key(&low)
-            {
-                continue;
-            }
-        }
-
-        // Convert .dds -> .png (avoids Thief1Remastered.exe 32-bit BGRA crash)
         if low.ends_with(".dds") {
-            let raw = item.src.read_bytes(&mut opened_zips)?;
+            let raw = item.src.read_bytes(opened_zips)?;
             let png = dds_to_png(&raw)?;
             let new_canon = format!("{}.png", &item.canon_path[..item.canon_path.len() - 4]);
-            let new_low = new_canon.to_ascii_lowercase();
-            filtered.insert(
-                new_low,
-                StagedEntry {
-                    canon_path: new_canon,
-                    src: SourceEntry::Memory(png),
-                },
-            );
+            stage_memory(&mut filtered, new_canon, png);
             continue;
         }
-
-        // Patch official Thief II .dml files; skip third-party FM DMLs
         if low.ends_with(".dml") {
-            if !is_official_t2_dml(&low) {
-                continue;
+            if is_official_t2_dml(&low) {
+                let raw = item.src.read_bytes(opened_zips)?;
+                let patched = patch_dml_content(&low, &raw);
+                stage_memory(&mut filtered, item.canon_path, patched);
             }
-            let raw = item.src.read_bytes(&mut opened_zips)?;
-            let patched = patch_dml_content(&low, &raw);
-            filtered.insert(
-                low,
-                StagedEntry {
-                    canon_path: item.canon_path,
-                    src: SourceEntry::Memory(patched),
-                },
-            );
             continue;
         }
-
         filtered.insert(low, item);
     }
 
-    // Ensure dark.gam.dml exists (for stock retail T2 installs without T2Fix)
     if !filtered.contains_key("dark.gam.dml") {
-        filtered.insert(
-            "dark.gam.dml".to_string(),
-            StagedEntry {
-                canon_path: "dark.gam.dml".to_string(),
-                src: SourceEntry::Memory(STOCK_DARK_GAM_DML.to_vec()),
-            },
-        );
+        stage_memory(&mut filtered, "dark.gam.dml", STOCK_DARK_GAM_DML.to_vec());
     }
+    Ok(filtered)
+}
 
-    // 5. Movies & thumbnails
-    let work_tmp_dir = cfg
-        .output_kpf
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(".t2_installer_work");
-    let _ = fs::remove_dir_all(&work_tmp_dir);
-
-    let mut mission_thumbs: HashMap<u32, Vec<u8>> = HashMap::new();
-    if cfg.skip_movies {
-        if let (Some(ff), Some(mov_dir)) = (cfg.ffmpeg_path.as_deref(), find_ci_path(&cfg.t2_dir, &["MOVIES"])) {
-            mission_thumbs = extract_mission_thumbs_only(ff, &mov_dir, &work_tmp_dir, T2_MISSION_NUMS);
-        }
-    } else {
-        if let Some(mov_dir) = find_ci_path(&cfg.t2_dir, &["MOVIES"]) {
-            let mut jobs = Vec::new();
-            for dent in fs::read_dir(&mov_dir).map_err(|e| e.to_string())?.flatten() {
-                let p = dent.path();
-                if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("avi")).unwrap_or(false) {
-                    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-                    let thumb_m = if stem.starts_with('b') {
-                        stem[1..].parse::<u32>().ok().filter(|n| T2_MISSION_NUMS.contains(n))
-                    } else {
-                        None
-                    };
-                    jobs.push(MovieJob {
-                        stem_low: stem,
-                        avi_path: p,
-                        extract_thumb_miss: thumb_m,
-                    });
-                } else if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("srt")).unwrap_or(false) {
-                    let fname = p.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
-                    let kpf_p = format!("movies/{}", fname);
-                    filtered.insert(
-                        kpf_p.clone(),
-                        StagedEntry {
-                            canon_path: kpf_p,
-                            src: SourceEntry::Disk(p),
-                        },
-                    );
-                }
-            }
-
-            if !jobs.is_empty() {
-                let ff = cfg
-                    .ffmpeg_path
-                    .as_deref()
-                    .ok_or_else(|| "ffmpeg is required to convert .avi cutscenes (or pass --skip-movies)".to_string())?;
-                on_progress(0.30, &format!("Converting {} AVI movies to VP9/Opus WEBM...", jobs.len()));
-                let cb_mtx = Mutex::new(&mut on_progress);
-                let movies_res = convert_movies_parallel(ff, jobs, &work_tmp_dir, |done, tot, stem| {
-                    let frac = 0.30 + 0.40 * (done as f32 / tot.max(1) as f32);
-                    (cb_mtx.lock().unwrap())(frac, &format!("Converted movie {}/{}: {}.webm", done, tot, stem));
-                })?;
-                for mr in movies_res {
-                    if let Some((m, png)) = mr.thumb_png {
-                        mission_thumbs.insert(m, png);
-                    }
-                    let key = mr.kpf_webm_path.to_ascii_lowercase();
-                    filtered.insert(
-                        key,
-                        StagedEntry {
-                            canon_path: mr.kpf_webm_path,
-                            src: SourceEntry::Disk(mr.webm_disk_path),
-                        },
-                    );
-                }
+fn collect_movie_jobs(
+    mov_dir: &Path,
+    filtered: &mut BTreeMap<String, StagedEntry>,
+) -> Result<Vec<MovieJob>, String> {
+    let mut jobs = Vec::new();
+    for p in fs::read_dir(mov_dir).map_err(|e| e.to_string())?.flatten().map(|d| d.path()) {
+        if is_ext_ci(&p, "avi") {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            let thumb_m = stem
+                .strip_prefix('b')
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|n| T2_MISSION_NUMS.contains(n));
+            jobs.push(MovieJob {
+                stem_low: stem,
+                avi_path: p,
+                extract_thumb_miss: thumb_m,
+            });
+        } else if is_ext_ci(&p, "srt") {
+            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                stage_disk(filtered, format!("movies/{}", fname.to_ascii_lowercase()), p);
             }
         }
     }
+    Ok(jobs)
+}
 
-    on_progress(0.72, "Generating campaign & mission thumbnails + injecting Remastered scripts...");
-    let camp_png = make_campaign_image_png(logo_pcx_bytes.as_deref())?;
-    filtered.insert(
-        "campaignimage.png".into(),
-        StagedEntry {
-            canon_path: "campaignimage.png".into(),
-            src: SourceEntry::Memory(camp_png.clone()),
-        },
-    );
+fn stage_movies_and_thumbs<F: FnMut(f32, &str) + Send>(
+    cfg: &BuildConfig,
+    work_tmp_dir: &Path,
+    filtered: &mut BTreeMap<String, StagedEntry>,
+    on_progress: &mut F,
+) -> Result<HashMap<u32, Vec<u8>>, String> {
+    let Some(mov_dir) = find_ci_path(&cfg.t2_dir, &["MOVIES"]) else {
+        return Ok(HashMap::new());
+    };
+    if cfg.options.skip_movies {
+        let thumbs = cfg
+            .ffmpeg_path
+            .as_deref()
+            .map(|ff| extract_mission_thumbs_only(ff, &mov_dir, work_tmp_dir, T2_MISSION_NUMS))
+            .unwrap_or_default();
+        return Ok(thumbs);
+    }
+
+    let jobs = collect_movie_jobs(&mov_dir, filtered)?;
+    if jobs.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let ff = cfg
+        .ffmpeg_path
+        .as_deref()
+        .ok_or_else(|| "ffmpeg is required to convert .avi cutscenes (or pass --skip-movies)".to_string())?;
+    on_progress(0.30, &format!("Converting {} AVI movies to VP9/Opus WEBM...", jobs.len()));
+
+    let cb_mtx = Mutex::new(on_progress);
+    let movies_res = convert_movies_parallel(ff, jobs, work_tmp_dir, |done, tot, stem| {
+        let frac = 0.30 + 0.40 * (done as f32 / tot.max(1) as f32);
+        (cb_mtx.lock().unwrap())(frac, &format!("Converted movie {}/{}: {}.webm", done, tot, stem));
+    })?;
+
+    let mut mission_thumbs = HashMap::new();
+    for mr in movies_res {
+        if let Some((m, png)) = mr.thumb_png {
+            mission_thumbs.insert(m, png);
+        }
+        stage_disk(filtered, mr.kpf_webm_path, mr.webm_disk_path);
+    }
+    Ok(mission_thumbs)
+}
+
+fn stage_dynamic_trapflags_dmls(
+    filtered: &mut BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) {
+    let Some(gam_bytes) = filtered
+        .get("dark.gam")
+        .and_then(|e| e.src.read_bytes(opened_zips).ok())
+    else {
+        return;
+    };
+    let Some(gam_db) = parse_dark_db(&gam_bytes) else {
+        return;
+    };
+
+    let mut trap_dmls: Vec<(String, Vec<u8>)> = Vec::new();
+    for &m in T2_MISSION_NUMS {
+        let mkey = format!("miss{}.mis", m);
+        let Some(mis_entry) = filtered.get(&mkey) else {
+            continue;
+        };
+        let Ok(mis_bytes) = mis_entry.src.read_bytes(opened_zips) else {
+            continue;
+        };
+        if let Some(dml_txt) = parse_dark_db(&mis_bytes).and_then(|db| generate_trapflags_dml(&gam_db, &db)) {
+            trap_dmls.push((format!("dbmods/{}/92_fix_trapflags.dml", mkey), dml_txt.into_bytes()));
+        }
+    }
+    for (canon, bytes) in trap_dmls {
+        stage_memory(filtered, canon, bytes);
+    }
+}
+
+fn stage_overlay_and_trapflags(
+    logo_pcx_bytes: Option<&[u8]>,
+    mut mission_thumbs: HashMap<u32, Vec<u8>>,
+    filtered: &mut BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> Result<(), String> {
+    let camp_png = make_campaign_image_png(logo_pcx_bytes)?;
+    stage_memory(filtered, "campaignimage.png", camp_png.clone());
 
     for &m in T2_MISSION_NUMS {
-        let thumb_bytes = if let Some(b) = mission_thumbs.remove(&m) {
-            b
-        } else {
-            resize_png_to_thumb(&camp_png, false)?
+        let thumb_bytes = match mission_thumbs.remove(&m) {
+            Some(b) => b,
+            None => resize_png_to_thumb(&camp_png, false)?,
         };
-        let path = format!("menu/miss/miss{}.png", m);
-        filtered.insert(
-            path.clone(),
-            StagedEntry {
-                canon_path: path,
-                src: SourceEntry::Memory(thumb_bytes),
-            },
-        );
+        stage_memory(filtered, format!("menu/miss/miss{}.png", m), thumb_bytes);
     }
 
-    // Overlay scripts, Remastered diff-fix/achievement DMLs, and campaign metadata
     for ov in OVERLAY_SCRIPTS
         .iter()
         .chain(OVERLAY_DMLS.iter())
+        .chain(OVERLAY_MATERIALS.iter())
         .chain(OVERLAY_META.iter())
     {
-        let key = ov.kpf_path.to_ascii_lowercase();
-        filtered.insert(
-            key,
-            StagedEntry {
-                canon_path: ov.kpf_path.to_string(),
-                src: SourceEntry::Memory(ov.bytes.to_vec()),
-            },
-        );
+        stage_memory(filtered, ov.kpf_path, ov.bytes.to_vec());
     }
 
-    // Dynamically generate per-mission 92_fix_trapflags.dml for TrapFlags-using objects
-    if let Some(gam_bytes) = filtered
-        .get("dark.gam")
-        .and_then(|e| e.src.read_bytes(&mut opened_zips).ok())
-    {
-        if let Some(gam_db) = parse_dark_db(&gam_bytes) {
-            let mut trap_dmls: Vec<(String, String, Vec<u8>)> = Vec::new();
-            for &m in T2_MISSION_NUMS {
-                let mkey = format!("miss{}.mis", m);
-                if let Some(mis_entry) = filtered.get(&mkey) {
-                    if let Ok(mis_bytes) = mis_entry.src.read_bytes(&mut opened_zips) {
-                        if let Some(mis_db) = parse_dark_db(&mis_bytes) {
-                            if let Some(dml_txt) = generate_trapflags_dml(&gam_db, &mis_db) {
-                                let canon = format!("dbmods/{}/92_fix_trapflags.dml", mkey);
-                                trap_dmls.push((
-                                    canon.to_ascii_lowercase(),
-                                    canon,
-                                    dml_txt.into_bytes(),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            for (low, canon, bytes) in trap_dmls {
-                filtered.insert(
-                    low,
-                    StagedEntry {
-                        canon_path: canon,
-                        src: SourceEntry::Memory(bytes),
-                    },
-                );
-            }
-        }
-    }
+    stage_dynamic_trapflags_dmls(filtered, opened_zips);
+    Ok(())
+}
 
-    // 6. Stream-write output .kpf.tmp (100% ZIP_STORED) and atomically replace
+fn write_and_verify_kpf<F: FnMut(f32, &str)>(
+    output_kpf: &Path,
+    work_tmp_dir: &Path,
+    filtered: BTreeMap<String, StagedEntry>,
+    mut opened_zips: HashMap<PathBuf, ZipArchive<File>>,
+    on_progress: &mut F,
+) -> Result<VerificationReport, String> {
     on_progress(0.76, &format!("Packing {} entries (ZIP_STORED)...", filtered.len()));
-    if let Some(parent) = cfg.output_kpf.parent() {
+    if let Some(parent) = output_kpf.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp_kpf = cfg.output_kpf.with_extension("kpf.tmp");
+    let tmp_kpf = output_kpf.with_extension("kpf.tmp");
     {
         let out_file = File::create(&tmp_kpf).map_err(|e| format!("Create {}: {}", tmp_kpf.display(), e))?;
         let mut zw = ZipWriter::new(out_file);
@@ -766,7 +841,7 @@ pub fn build_thief2_kpf<F: FnMut(f32, &str) + Send>(
         zw.finish().map_err(|e| e.to_string())?;
     }
     drop(opened_zips);
-    let _ = fs::remove_dir_all(&work_tmp_dir);
+    let _ = fs::remove_dir_all(work_tmp_dir);
 
     on_progress(0.96, "Verifying archive invariants...");
     let report = verify_kpf(&tmp_kpf)?;
@@ -775,13 +850,47 @@ pub fn build_thief2_kpf<F: FnMut(f32, &str) + Send>(
         return Err(format!("KPF verification failed: {:?}", report));
     }
 
-    if cfg.output_kpf.exists() {
-        fs::remove_file(&cfg.output_kpf).map_err(|e| e.to_string())?;
+    if output_kpf.exists() {
+        fs::remove_file(output_kpf).map_err(|e| e.to_string())?;
     }
-    fs::rename(&tmp_kpf, &cfg.output_kpf).map_err(|e| format!("Rename kpf: {}", e))?;
+    fs::rename(&tmp_kpf, output_kpf).map_err(|e| format!("Rename kpf: {}", e))?;
 
-    on_progress(1.0, &format!("Done! Built {} ({} entries, {} bytes).", cfg.output_kpf.display(), report.total_entries, report.total_bytes));
+    on_progress(1.0, &format!("Done! Built {} ({} entries, {} bytes).", output_kpf.display(), report.total_entries, report.total_bytes));
     Ok(report)
+}
+
+pub fn build_thief2_kpf<F: FnMut(f32, &str) + Send>(
+    cfg: &BuildConfig,
+    mut on_progress: F,
+) -> Result<VerificationReport, String> {
+    on_progress(0.02, "Indexing Nightdive Remaster archives...");
+    let cats = RemasterCatalogs::load(&cfg.remaster_dir);
+
+    on_progress(0.08, "Collecting Thief II CRFs, missions, and patches...");
+    let mut entries: BTreeMap<String, StagedEntry> = BTreeMap::new();
+    stage_base_assets(&cfg.t2_dir, &mut entries)?;
+    if cfg.options.include_t2fix {
+        stage_t2fix_layers(&cfg.t2_dir, &mut entries);
+    }
+
+    on_progress(0.22, "Filtering, unshadowing Remaster assets, and converting textures/DMLs...");
+    let mut opened_zips: HashMap<PathBuf, ZipArchive<File>> = HashMap::new();
+    let logo_pcx_bytes = extract_logo_pcx(&entries, &mut opened_zips);
+    let mut filtered = filter_and_transform_entries(entries, &cfg.options, &cats, &mut opened_zips)?;
+
+    let work_tmp_dir = cfg
+        .output_kpf
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".t2_installer_work");
+    let _ = fs::remove_dir_all(&work_tmp_dir);
+
+    let mission_thumbs = stage_movies_and_thumbs(cfg, &work_tmp_dir, &mut filtered, &mut on_progress)?;
+
+    on_progress(0.72, "Generating campaign & mission thumbnails + injecting Remastered scripts...");
+    stage_overlay_and_trapflags(logo_pcx_bytes.as_deref(), mission_thumbs, &mut filtered, &mut opened_zips)?;
+
+    write_and_verify_kpf(&cfg.output_kpf, &work_tmp_dir, filtered, opened_zips, &mut on_progress)
 }
 
 pub fn verify_kpf(kpf_path: &Path) -> Result<VerificationReport, String> {
@@ -862,6 +971,73 @@ fn read_i32_le(b: &[u8], off: usize) -> Option<i32> {
     Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+fn parse_trap_flags_chunk(payload: &[u8], out: &mut HashMap<i32, u32>) {
+    let mut pos = 0usize;
+    while pos + 8 <= payload.len() {
+        let Some(oid) = read_i32_le(payload, pos) else {
+            break;
+        };
+        let Some(sz) = read_u32_le(payload, pos + 4).map(|v| v as usize) else {
+            break;
+        };
+        pos += 8;
+        let Some(end) = pos.checked_add(sz) else {
+            break;
+        };
+        if end > payload.len() {
+            break;
+        }
+        if sz >= 4 {
+            if let Some(flags) = read_u32_le(payload, pos) {
+                out.insert(oid, flags);
+            }
+        }
+        pos = end;
+    }
+}
+
+fn parse_scripts_chunk(payload: &[u8], out: &mut HashMap<i32, ([String; 4], bool)>) {
+    let mut pos = 0usize;
+    while pos + 8 <= payload.len() {
+        let Some(oid) = read_i32_le(payload, pos) else {
+            break;
+        };
+        let Some(sz) = read_u32_le(payload, pos + 4).map(|v| v as usize) else {
+            break;
+        };
+        pos += 8;
+        let Some(end) = pos.checked_add(sz) else {
+            break;
+        };
+        if end > payload.len() {
+            break;
+        }
+        let body = &payload[pos..end];
+        let mut slots: [String; 4] = Default::default();
+        for (s_idx, slot) in slots.iter_mut().enumerate() {
+            if (s_idx + 1) * 32 <= body.len() {
+                let sraw = &body[s_idx * 32..(s_idx + 1) * 32];
+                let slen = sraw.iter().position(|&b| b == 0).unwrap_or(32);
+                *slot = String::from_utf8_lossy(&sraw[..slen]).into_owned();
+            }
+        }
+        let dont_inh = body.len() >= 132 && read_u32_le(body, 128).unwrap_or(0) != 0;
+        out.insert(oid, (slots, dont_inh));
+        pos = end;
+    }
+}
+
+fn parse_metaprop_chunk(payload: &[u8], out: &mut HashMap<i32, Vec<i32>>) {
+    let mut pos = 0usize;
+    while pos + 14 <= payload.len() {
+        let (Some(src), Some(dst)) = (read_i32_le(payload, pos + 4), read_i32_le(payload, pos + 8)) else {
+            break;
+        };
+        out.entry(src).or_default().push(dst);
+        pos += 14;
+    }
+}
+
 fn parse_dark_db(data: &[u8]) -> Option<DarkDbChunkData> {
     if data.len() < 8 {
         return None;
@@ -889,59 +1065,9 @@ fn parse_dark_db(data: &[u8]) -> Option<DarkDbChunkData> {
         let payload = &data[pay_start..pay_end];
 
         match cname.as_ref() {
-            "P$TrapFlags" => {
-                let mut pos = 0;
-                while pos + 8 <= payload.len() {
-                    let oid = read_i32_le(payload, pos)?;
-                    let sz = read_u32_le(payload, pos + 4)? as usize;
-                    pos += 8;
-                    if pos + sz > payload.len() {
-                        break;
-                    }
-                    if sz >= 4 {
-                        if let Some(flags) = read_u32_le(payload, pos) {
-                            out.trap_flags.insert(oid, flags);
-                        }
-                    }
-                    pos += sz;
-                }
-            }
-            "P$Scripts" => {
-                let mut pos = 0;
-                while pos + 8 <= payload.len() {
-                    let oid = read_i32_le(payload, pos)?;
-                    let sz = read_u32_le(payload, pos + 4)? as usize;
-                    pos += 8;
-                    if pos + sz > payload.len() {
-                        break;
-                    }
-                    let body = &payload[pos..pos + sz];
-                    let mut slots: [String; 4] = Default::default();
-                    for s_idx in 0..4 {
-                        if (s_idx + 1) * 32 <= body.len() {
-                            let sraw = &body[s_idx * 32..(s_idx + 1) * 32];
-                            let slen = sraw.iter().position(|&b| b == 0).unwrap_or(32);
-                            slots[s_idx] = String::from_utf8_lossy(&sraw[..slen]).into_owned();
-                        }
-                    }
-                    let dont_inh = if body.len() >= 132 {
-                        read_u32_le(body, 128).unwrap_or(0) != 0
-                    } else {
-                        false
-                    };
-                    out.scripts.insert(oid, (slots, dont_inh));
-                    pos += sz;
-                }
-            }
-            "L$MetaProp" => {
-                let mut pos = 0;
-                while pos + 14 <= payload.len() {
-                    let src = read_i32_le(payload, pos + 4)?;
-                    let dst = read_i32_le(payload, pos + 8)?;
-                    out.metaprops.entry(src).or_default().push(dst);
-                    pos += 14;
-                }
-            }
+            "P$TrapFlags" => parse_trap_flags_chunk(payload, &mut out.trap_flags),
+            "P$Scripts" => parse_scripts_chunk(payload, &mut out.scripts),
+            "L$MetaProp" => parse_metaprop_chunk(payload, &mut out.metaprops),
             _ => {}
         }
     }
@@ -1022,6 +1148,13 @@ fn effective_scripts(oid: i32, gam: &DarkDbChunkData, mis: &DarkDbChunkData) -> 
     out
 }
 
+fn is_direct_t2_trap_script(name: &str) -> bool {
+    matches!(
+        name,
+        "TrigQVar" | "TrapSetQVar" | "TrapPatrol" | "TrapTeleporter"
+    )
+}
+
 fn generate_trapflags_dml(gam: &DarkDbChunkData, mis: &DarkDbChunkData) -> Option<String> {
     let mut candidates = BTreeSet::new();
     for &oid in mis.trap_flags.keys().chain(mis.scripts.keys()).chain(mis.metaprops.keys()) {
@@ -1032,7 +1165,11 @@ fn generate_trapflags_dml(gam: &DarkDbChunkData, mis: &DarkDbChunkData) -> Optio
 
     let mut body = String::new();
     for oid in candidates {
-        if effective_trap_flags(oid, gam, mis) == 0 {
+        let has_direct_t2_trap = mis
+            .scripts
+            .get(&oid)
+            .is_some_and(|(slots, _)| slots.iter().any(|s| is_direct_t2_trap_script(s)));
+        if effective_trap_flags(oid, gam, mis) == 0 && !has_direct_t2_trap {
             continue;
         }
         let scripts = effective_scripts(oid, gam, mis);
@@ -1137,11 +1274,10 @@ mod tests {
             remaster_dir: rem,
             output_kpf: out_kpf.clone(),
             ffmpeg_path: None,
-            skip_movies: true,
-            include_t2fix: true,
-            unshadow_tier1: true,
-            unshadow_tier2: true,
-            clean_tier3: true,
+            options: BuildOptions {
+                skip_movies: true,
+                ..BuildOptions::default()
+            },
         };
 
         let rep = build_thief2_kpf(&cfg, |_, _| {}).expect("build_thief2_kpf");
@@ -1245,5 +1381,41 @@ mod tests {
         assert!(dml.contains("\"Script 1\" \"T2TrapRelay\""));
         assert!(dml.contains("\"Don't Inherit\" TRUE"));
         assert!(!dml.contains(" 500 "));
+    }
+
+    #[test]
+    fn test_parse_dark_db_handles_overflowing_record_size() {
+        let mut bad_tf = Vec::new();
+        bad_tf.extend_from_slice(&10i32.to_le_bytes());
+        bad_tf.extend_from_slice(&u32::MAX.to_le_bytes());
+        bad_tf.extend_from_slice(&1u32.to_le_bytes());
+
+        let mut bad_scripts = Vec::new();
+        bad_scripts.extend_from_slice(&10i32.to_le_bytes());
+        bad_scripts.extend_from_slice(&u32::MAX.to_le_bytes());
+
+        let db_bytes = build_mock_dark_db(&[("P$TrapFlags", &bad_tf), ("P$Scripts", &bad_scripts)]);
+        let db = parse_dark_db(&db_bytes).expect("db should parse without wrapping");
+        assert!(db.trap_flags.is_empty());
+        assert!(db.scripts.is_empty());
+    }
+
+    #[test]
+    fn test_generate_trapflags_dml_remaps_direct_t2_traps_without_flags() {
+        let gam_db = DarkDbChunkData::default();
+        let mut m_scripts = Vec::new();
+        push_script_rec(&mut m_scripts, 163, &["TrigQVar"], false);
+        push_script_rec(&mut m_scripts, 228, &["TrapTeleporter"], false);
+        push_script_rec(&mut m_scripts, 300, &["StdButton"], false);
+
+        let mis_bytes = build_mock_dark_db(&[("P$Scripts", &m_scripts)]);
+        let mis_db = parse_dark_db(&mis_bytes).expect("mis db");
+
+        let dml = generate_trapflags_dml(&gam_db, &mis_db).expect("generated dml");
+        assert!(dml.contains("+ObjProp 163 \"Scripts\""));
+        assert!(dml.contains("\"Script 0\" \"T2TrigQVar\""));
+        assert!(dml.contains("+ObjProp 228 \"Scripts\""));
+        assert!(dml.contains("\"Script 0\" \"T2TrapTeleporter\""));
+        assert!(!dml.contains(" 300 "));
     }
 }

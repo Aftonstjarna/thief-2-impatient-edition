@@ -1,4 +1,4 @@
-use crate::builder::{build_thief2_kpf, BuildConfig};
+use crate::builder::{build_thief2_kpf, BuildConfig, BuildOptions};
 use crate::detect::{
     detect_remaster_install, detect_t2_install, inspect_remaster_dir, inspect_t2_dir,
     RemasterInstallInfo, T2InstallInfo,
@@ -29,11 +29,7 @@ pub struct InstallerApp {
     t2_info: T2InstallInfo,
     rem_info: RemasterInstallInfo,
     ffmpeg_found: Option<PathBuf>,
-    include_t2fix: bool,
-    unshadow_tier1: bool,
-    unshadow_tier2: bool,
-    clean_tier3: bool,
-    skip_movies: bool,
+    options: BuildOptions,
     shared: Arc<Mutex<SharedState>>,
 }
 
@@ -61,11 +57,7 @@ impl InstallerApp {
             t2_info,
             rem_info,
             ffmpeg_found,
-            include_t2fix: true,
-            unshadow_tier1: true,
-            unshadow_tier2: true,
-            clean_tier3: true,
-            skip_movies: false,
+            options: BuildOptions::default(),
             shared: Arc::new(Mutex::new(SharedState {
                 busy: false,
                 progress: 0.0,
@@ -115,11 +107,7 @@ impl InstallerApp {
             remaster_dir: rem.clone(),
             output_kpf: rem.join("fms").join("thief_2.kpf"),
             ffmpeg_path: self.ffmpeg_found.clone(),
-            skip_movies: self.skip_movies,
-            include_t2fix: self.include_t2fix,
-            unshadow_tier1: self.unshadow_tier1,
-            unshadow_tier2: self.unshadow_tier2,
-            clean_tier3: self.clean_tier3,
+            options: self.options.clone(),
         };
         let shared = Arc::clone(&self.shared);
         {
@@ -147,40 +135,104 @@ impl InstallerApp {
             ctx.request_repaint();
         });
     }
+
+    fn drain_worker_events(&mut self) -> bool {
+        let mut need_refresh = false;
+        let mut s = self.shared.lock().unwrap();
+        let evs = std::mem::take(&mut s.events);
+        for ev in evs {
+            match ev {
+                WorkerEvent::Progress(p, m) => {
+                    s.progress = p;
+                    s.logs.push(m);
+                }
+                WorkerEvent::FfmpegDownloaded(p) => {
+                    self.ffmpeg_path = p.to_string_lossy().into_owned();
+                    s.logs.push(format!("ffmpeg installed: {}", self.ffmpeg_path));
+                    s.busy = false;
+                    need_refresh = true;
+                }
+                WorkerEvent::Done(m) => {
+                    s.progress = 1.0;
+                    s.logs.push(m);
+                    s.busy = false;
+                }
+                WorkerEvent::Error(e) => {
+                    s.logs.push(format!("ERROR: {}", e));
+                    s.busy = false;
+                }
+            }
+        }
+        need_refresh
+    }
+
+    fn path_picker_row(
+        ui: &mut egui::Ui,
+        label: &str,
+        path: &mut String,
+        valid: bool,
+        status_text: &str,
+        busy: bool,
+    ) -> bool {
+        ui.label(label);
+        let mut changed = ui
+            .add_enabled(!busy, egui::TextEdit::singleline(path).desired_width(430.0))
+            .changed();
+        if ui.add_enabled(!busy, egui::Button::new("Browse...")).clicked() {
+            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                *path = p.to_string_lossy().into_owned();
+                changed = true;
+            }
+        }
+        ui.end_row();
+
+        ui.label("");
+        ui.colored_label(
+            if valid { egui::Color32::LIGHT_GREEN } else { egui::Color32::LIGHT_RED },
+            status_text,
+        );
+        ui.label("");
+        ui.end_row();
+        changed
+    }
+
+    fn render_ffmpeg_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) {
+        ui.horizontal(|ui| {
+            ui.label("ffmpeg:");
+            let ff_text = match &self.ffmpeg_found {
+                Some(p) => format!("Found: {}", p.display()),
+                None => "Not found (needed for .avi -> .webm cutscenes)".to_string(),
+            };
+            ui.colored_label(
+                if self.ffmpeg_found.is_some() { egui::Color32::LIGHT_GREEN } else { egui::Color32::YELLOW },
+                ff_text,
+            );
+            if self.ffmpeg_found.is_none() && ui.add_enabled(!busy, egui::Button::new("Download ffmpeg")).clicked() {
+                self.start_ffmpeg_download(ctx.clone());
+            }
+            if ui.add_enabled(!busy, egui::Button::new("Browse...")).clicked() {
+                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                    self.ffmpeg_path = p.to_string_lossy().into_owned();
+                    self.refresh_status();
+                }
+            }
+        });
+    }
+
+    fn render_options_section(&mut self, ui: &mut egui::Ui, busy: bool) {
+        ui.label("Build Options:");
+        let opts = &mut self.options;
+        ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.include_t2fix, "Include T2Fix / cam_mod.ini layers if present"));
+        ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.unshadow_tier1, "Restore Remaster TrueType fonts, UI strings & book layouts (Tier 1)"));
+        ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.unshadow_tier2, "Use Remaster HD shared 3D models where available (Tier 2)"));
+        ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.clean_tier3, "Strip dead 32-bit .osm binaries, authoring junk & T1 duplicates (Tier 3)"));
+        ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.skip_movies, "Skip .avi cutscene/briefing conversion (faster test build)"));
+    }
 }
 
 impl eframe::App for InstallerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Drain worker events
-        let mut need_refresh = false;
-        {
-            let mut s = self.shared.lock().unwrap();
-            let evs: Vec<_> = s.events.drain(..).collect();
-            for ev in evs {
-                match ev {
-                    WorkerEvent::Progress(p, m) => {
-                        s.progress = p;
-                        s.logs.push(m);
-                    }
-                    WorkerEvent::FfmpegDownloaded(p) => {
-                        self.ffmpeg_path = p.to_string_lossy().into_owned();
-                        s.logs.push(format!("ffmpeg installed: {}", self.ffmpeg_path));
-                        s.busy = false;
-                        need_refresh = true;
-                    }
-                    WorkerEvent::Done(m) => {
-                        s.progress = 1.0;
-                        s.logs.push(m);
-                        s.busy = false;
-                    }
-                    WorkerEvent::Error(e) => {
-                        s.logs.push(format!("ERROR: {}", e));
-                        s.busy = false;
-                    }
-                }
-            }
-        }
-        if need_refresh {
+        if self.drain_worker_events() {
             self.refresh_status();
         }
 
@@ -191,89 +243,46 @@ impl eframe::App for InstallerApp {
             ui.label("Packages your Thief II installation into fms/thief_2.kpf for Nightdive's Thief: The Dark Project Remastered.");
             ui.add_space(8.0);
 
+            let mut need_refresh = false;
             egui::Grid::new("paths_grid").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
-                ui.label("Thief II Folder:");
-                if ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.t2_path).desired_width(430.0)).changed() {
-                    self.refresh_status();
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Browse...")).clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                        self.t2_path = p.to_string_lossy().into_owned();
-                        self.refresh_status();
-                    }
-                }
-                ui.end_row();
-
-                ui.label("");
-                ui.colored_label(
-                    if self.t2_info.valid { egui::Color32::LIGHT_GREEN } else { egui::Color32::LIGHT_RED },
+                need_refresh |= Self::path_picker_row(
+                    ui,
+                    "Thief II Folder:",
+                    &mut self.t2_path,
+                    self.t2_info.valid,
                     &self.t2_info.status_text,
+                    busy,
                 );
-                ui.label("");
-                ui.end_row();
-
-                ui.label("Remastered Folder:");
-                if ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.remaster_path).desired_width(430.0)).changed() {
-                    self.refresh_status();
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Browse...")).clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                        self.remaster_path = p.to_string_lossy().into_owned();
-                        self.refresh_status();
-                    }
-                }
-                ui.end_row();
-
-                ui.label("");
-                ui.colored_label(
-                    if self.rem_info.valid { egui::Color32::LIGHT_GREEN } else { egui::Color32::LIGHT_RED },
+                need_refresh |= Self::path_picker_row(
+                    ui,
+                    "Remastered Folder:",
+                    &mut self.remaster_path,
+                    self.rem_info.valid,
                     &self.rem_info.status_text,
+                    busy,
                 );
-                ui.label("");
-                ui.end_row();
             });
+            if need_refresh {
+                self.refresh_status();
+            }
 
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("ffmpeg:");
-                let ff_text = match &self.ffmpeg_found {
-                    Some(p) => format!("Found: {}", p.display()),
-                    None => "Not found (needed for .avi -> .webm cutscenes)".to_string(),
-                };
-                ui.colored_label(
-                    if self.ffmpeg_found.is_some() { egui::Color32::LIGHT_GREEN } else { egui::Color32::YELLOW },
-                    ff_text,
-                );
-                if self.ffmpeg_found.is_none() && ui.add_enabled(!busy, egui::Button::new("Download ffmpeg")).clicked() {
-                    self.start_ffmpeg_download(ctx.clone());
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Browse...")).clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_file() {
-                        self.ffmpeg_path = p.to_string_lossy().into_owned();
-                        self.refresh_status();
-                    }
-                }
-            });
+            self.render_ffmpeg_row(ui, ctx, busy);
 
             ui.separator();
-            ui.label("Build Options:");
-            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.include_t2fix, "Include T2Fix / cam_mod.ini layers if present"));
-            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.unshadow_tier1, "Restore Remaster TrueType fonts, UI strings & book layouts (Tier 1)"));
-            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.unshadow_tier2, "Use Remaster HD shared 3D models where available (Tier 2)"));
-            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.clean_tier3, "Strip dead 32-bit .osm binaries, authoring junk & T1 duplicates (Tier 3)"));
-            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.skip_movies, "Skip .avi cutscene/briefing conversion (faster test build)"));
+            self.render_options_section(ui, busy);
 
             ui.add_space(8.0);
             let can_install = !busy
                 && self.t2_info.valid
                 && self.rem_info.valid
-                && (self.skip_movies || self.ffmpeg_found.is_some());
+                && (self.options.skip_movies || self.ffmpeg_found.is_some());
 
             ui.horizontal(|ui| {
                 if ui.add_enabled(can_install, egui::Button::new("Build & Install thief_2.kpf")).clicked() {
                     self.start_install(ctx.clone());
                 }
-                if !can_install && !busy && !self.skip_movies && self.ffmpeg_found.is_none() {
+                if !can_install && !busy && !self.options.skip_movies && self.ffmpeg_found.is_none() {
                     ui.label("Install or download ffmpeg (or enable Skip movies) to proceed.");
                 }
             });
