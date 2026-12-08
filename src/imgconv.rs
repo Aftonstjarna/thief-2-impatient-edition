@@ -27,45 +27,92 @@ fn extract_channel(px: u32, mask: u32) -> u8 {
     }
 }
 
-/// Converts a .dds image (including uncompressed 32-bit BGRA which crashes
-/// Thief1Remastered.exe at 0x1409cc629) into lossless RGBA8 PNG bytes.
+fn decode_padded_dxt_dds(dds_bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    // Support compressed DXT textures whose frame size differs from stored 4x4 blocks:
+    // decode the padded block dimensions, then crop back to the frame size.
+    // (DX10 BC1-3 headers are not handled here and are unused in Thief FMs.)
+    let padded_width = width.checked_add(3).ok_or("DDS width overflow")? & !3;
+    let padded_height = height.checked_add(3).ok_or("DDS height overflow")? & !3;
+    let mut padded = dds_bytes.to_vec();
+    padded[12..16].copy_from_slice(&padded_height.to_le_bytes());
+    padded[16..20].copy_from_slice(&padded_width.to_le_bytes());
+    let decoded = image::load_from_memory_with_format(&padded, ImageFormat::Dds)
+        .map_err(|e| format!("DDS decode failed: {}", e))?
+        .to_rgba8();
+    let cropped = image::imageops::crop_imm(&decoded, 0, 0, width, height).to_image();
+    encode_rgba_png(width, height, cropped.as_raw())
+}
+
+fn decode_uncompressed_rgb_dds(
+    dds_bytes: &[u8],
+    width: u32,
+    height: u32,
+    pf_flags: u32,
+    bpp: u32,
+) -> Result<Vec<u8>, String> {
+    let r_mask = u32_le(dds_bytes, 92);
+    let g_mask = u32_le(dds_bytes, 96);
+    let b_mask = u32_le(dds_bytes, 100);
+    let a_mask = u32_le(dds_bytes, 104);
+
+    let bytes_per_pixel = (bpp / 8) as usize;
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "DDS dimensions overflow".to_string())?;
+    let expected = pixel_count
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| "DDS dimensions overflow".to_string())?;
+    let rgba_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| "DDS dimensions overflow".to_string())?;
+
+    let pixels = &dds_bytes[128..];
+    if pixels.len() < expected {
+        return Err(format!(
+            "Truncated {}-bit DDS ({}x{}, need {} bytes, got {})",
+            bpp,
+            width,
+            height,
+            expected,
+            pixels.len()
+        ));
+    }
+
+    let has_alpha =
+        (pf_flags & 0x01) != 0 && a_mask != 0 && (bpp == 32 || (a_mask & 0xFF00_0000) == 0);
+    let mut rgba = Vec::with_capacity(rgba_len);
+    for chunk in pixels[..expected].chunks_exact(bytes_per_pixel) {
+        let b3 = if bytes_per_pixel == 4 { chunk[3] } else { 0 };
+        let px = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], b3]);
+        rgba.push(extract_channel(px, r_mask));
+        rgba.push(extract_channel(px, g_mask));
+        rgba.push(extract_channel(px, b_mask));
+        rgba.push(if has_alpha { extract_channel(px, a_mask) } else { 255 });
+    }
+    encode_rgba_png(width, height, &rgba)
+}
+
+/// Converts a .dds image (including uncompressed 24/32-bit RGB/BGRA which
+/// crashes Thief1Remastered.exe at 0x1409cc629) into lossless RGBA8 PNG bytes.
 pub fn dds_to_png(dds_bytes: &[u8]) -> Result<Vec<u8>, String> {
     if dds_bytes.len() >= 128 && &dds_bytes[0..4] == b"DDS " && u32_le(dds_bytes, 4) == 124 {
         let height = u32_le(dds_bytes, 12);
         let width = u32_le(dds_bytes, 16);
         let pf_flags = u32_le(dds_bytes, 80);
         let bpp = u32_le(dds_bytes, 88);
-        let r_mask = u32_le(dds_bytes, 92);
-        let g_mask = u32_le(dds_bytes, 96);
-        let b_mask = u32_le(dds_bytes, 100);
-        let a_mask = u32_le(dds_bytes, 104);
+
+        if (pf_flags & 0x04) != 0
+            && matches!(&dds_bytes[84..88], b"DXT1" | b"DXT3" | b"DXT5")
+            && width > 0
+            && height > 0
+            && (!width.is_multiple_of(4) || !height.is_multiple_of(4))
+        {
+            return decode_padded_dxt_dds(dds_bytes, width, height);
+        }
 
         let is_uncompressed_rgb = (pf_flags & 0x40) != 0 && (pf_flags & 0x04) == 0;
-        if is_uncompressed_rgb && bpp == 32 && width > 0 && height > 0 {
-            let expected = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|n| n.checked_mul(4))
-                .ok_or_else(|| "DDS dimensions overflow".to_string())?;
-            let pixels = &dds_bytes[128..];
-            if pixels.len() < expected {
-                return Err(format!(
-                    "Truncated 32-bit DDS ({}x{}, need {} bytes, got {})",
-                    width,
-                    height,
-                    expected,
-                    pixels.len()
-                ));
-            }
-            let has_alpha = (pf_flags & 0x01) != 0 && a_mask != 0;
-            let mut rgba = Vec::with_capacity(expected);
-            for &chunk in pixels[..expected].as_chunks::<4>().0 {
-                let px = u32::from_le_bytes(chunk);
-                rgba.push(extract_channel(px, r_mask));
-                rgba.push(extract_channel(px, g_mask));
-                rgba.push(extract_channel(px, b_mask));
-                rgba.push(if has_alpha { extract_channel(px, a_mask) } else { 255 });
-            }
-            return encode_rgba_png(width, height, &rgba);
+        if is_uncompressed_rgb && (bpp == 24 || bpp == 32) && width > 0 && height > 0 {
+            return decode_uncompressed_rgb_dds(dds_bytes, width, height, pf_flags, bpp);
         }
     }
 
@@ -208,6 +255,41 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::unusual_byte_groupings)]
+    fn test_dxt_partial_edge_blocks() {
+        let mut dds = vec![0u8; 128];
+        dds[0..4].copy_from_slice(b"DDS ");
+        dds[4..8].copy_from_slice(&124u32.to_le_bytes());
+        dds[8..12].copy_from_slice(&0x1007u32.to_le_bytes());
+        dds[12..16].copy_from_slice(&5u32.to_le_bytes());
+        dds[16..20].copy_from_slice(&5u32.to_le_bytes());
+        dds[76..80].copy_from_slice(&32u32.to_le_bytes());
+        dds[80..84].copy_from_slice(&4u32.to_le_bytes());
+        dds[84..88].copy_from_slice(b"DXT1");
+
+        // 4 blocks
+        for color in [
+            0b11111_000000_00000u16, // red
+            0b00000_111111_00000,    // green
+            0b00000_000000_11111,    // blue
+            0b11111_111111_11111,    // white
+        ] {
+            dds.extend_from_slice(&color.to_le_bytes());
+            dds.extend_from_slice(&0u16.to_le_bytes());
+            dds.extend_from_slice(&[0; 4]);
+        }
+
+        let png = dds_to_png(&dds).unwrap();
+
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (5, 5));
+        assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(img.get_pixel(4, 0).0, [0, 255, 0, 255]);
+        assert_eq!(img.get_pixel(0, 4).0, [0, 0, 255, 255]);
+        assert_eq!(img.get_pixel(4, 4).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
     fn test_uncompressed_bgra_dds_to_png() {
         let mut dds = vec![0u8; 128 + 16]; // 2x2 BGRA
         dds[0..4].copy_from_slice(b"DDS ");
@@ -226,6 +308,31 @@ mod tests {
         let dec = image::load_from_memory(&png).expect("png decode").to_rgba8();
         assert_eq!(dec.dimensions(), (2, 2));
         assert_eq!(dec.get_pixel(0, 0).0, [200, 20, 10, 128]);
+    }
+
+    #[test]
+    fn test_uncompressed_24bit_bgr_dds_to_png() {
+        let mut dds = vec![0u8; 128 + 12]; // 2x2 BGR
+        dds[0..4].copy_from_slice(b"DDS ");
+        dds[4..8].copy_from_slice(&124u32.to_le_bytes());
+        dds[12..16].copy_from_slice(&2u32.to_le_bytes()); // h=2
+        dds[16..20].copy_from_slice(&2u32.to_le_bytes()); // w=2
+        // Even if a faulty header sets DDPF_ALPHAPIXELS + upper-byte a_mask, 24-bpp stays opaque
+        dds[80..84].copy_from_slice(&0x41u32.to_le_bytes());
+        dds[88..92].copy_from_slice(&24u32.to_le_bytes());
+        dds[92..96].copy_from_slice(&0x00FF0000u32.to_le_bytes());
+        dds[96..100].copy_from_slice(&0x0000FF00u32.to_le_bytes());
+        dds[100..104].copy_from_slice(&0x000000FFu32.to_le_bytes());
+        dds[104..108].copy_from_slice(&0xFF000000u32.to_le_bytes());
+        // Pixel (0,0): B=15, G=90, R=210; Pixel (1,1): B=250, G=12, R=34
+        dds[128..131].copy_from_slice(&[15, 90, 210]);
+        dds[137..140].copy_from_slice(&[250, 12, 34]);
+
+        let png = dds_to_png(&dds).expect("dds_to_png 24-bit");
+        let dec = image::load_from_memory(&png).expect("png decode").to_rgba8();
+        assert_eq!(dec.dimensions(), (2, 2));
+        assert_eq!(dec.get_pixel(0, 0).0, [210, 90, 15, 255]);
+        assert_eq!(dec.get_pixel(1, 1).0, [34, 12, 250, 255]);
     }
 
     #[test]
