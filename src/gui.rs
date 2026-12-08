@@ -61,7 +61,7 @@ impl InstallerApp {
             shared: Arc::new(Mutex::new(SharedState {
                 busy: false,
                 progress: 0.0,
-                logs: vec!["Ready. Select your Thief II and Thief Remastered folders.".into()],
+                logs: Vec::new(),
                 events: Vec::new(),
             })),
         }
@@ -83,7 +83,7 @@ impl InstallerApp {
         {
             let mut s = shared.lock().unwrap();
             s.busy = true;
-            s.logs.push("Starting static ffmpeg download...".into());
+            s.logs.push("Downloading ffmpeg...".into());
         }
         std::thread::spawn(move || {
             let res = download_ffmpeg(|msg| {
@@ -115,7 +115,7 @@ impl InstallerApp {
             s.busy = true;
             s.progress = 0.0;
             s.logs.clear();
-            s.logs.push("Starting Thief II Remastered KPF build...".into());
+            s.logs.push("Starting installation...".into());
         }
         std::thread::spawn(move || {
             let res = build_thief2_kpf(&cfg, |frac, msg| {
@@ -126,7 +126,7 @@ impl InstallerApp {
             let mut s = shared.lock().unwrap();
             match res {
                 Ok(rep) => s.events.push(WorkerEvent::Done(format!(
-                    "SUCCESS: {} entries, {:.2} MB, 0 errors.",
+                    "Install complete ({} files, {:.1} MB).",
                     rep.total_entries,
                     rep.total_bytes as f64 / (1024.0 * 1024.0)
                 ))),
@@ -148,7 +148,7 @@ impl InstallerApp {
                 }
                 WorkerEvent::FfmpegDownloaded(p) => {
                     self.ffmpeg_path = p.to_string_lossy().into_owned();
-                    s.logs.push(format!("ffmpeg installed: {}", self.ffmpeg_path));
+                    s.logs.push(format!("ffmpeg ready: {}", self.ffmpeg_path));
                     s.busy = false;
                     need_refresh = true;
                 }
@@ -158,7 +158,7 @@ impl InstallerApp {
                     s.busy = false;
                 }
                 WorkerEvent::Error(e) => {
-                    s.logs.push(format!("ERROR: {}", e));
+                    s.logs.push(format!("Error: {}", e));
                     s.busy = false;
                 }
             }
@@ -176,7 +176,7 @@ impl InstallerApp {
     ) -> bool {
         ui.label(label);
         let mut changed = ui
-            .add_enabled(!busy, egui::TextEdit::singleline(path).desired_width(430.0))
+            .add_enabled(!busy, egui::TextEdit::singleline(path).desired_width(420.0))
             .changed();
         if ui.add_enabled(!busy, egui::Button::new("Browse...")).clicked() {
             if let Some(p) = rfd::FileDialog::new().pick_folder() {
@@ -187,10 +187,13 @@ impl InstallerApp {
         ui.end_row();
 
         ui.label("");
-        ui.colored_label(
-            if valid { egui::Color32::LIGHT_GREEN } else { egui::Color32::LIGHT_RED },
-            status_text,
-        );
+        if valid {
+            ui.weak(status_text);
+        } else if !status_text.is_empty() {
+            ui.colored_label(egui::Color32::from_rgb(235, 110, 110), status_text);
+        } else {
+            ui.label("");
+        }
         ui.label("");
         ui.end_row();
         changed
@@ -198,35 +201,51 @@ impl InstallerApp {
 
     fn render_ffmpeg_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) {
         ui.horizontal(|ui| {
-            ui.label("ffmpeg:");
-            let ff_text = match &self.ffmpeg_found {
-                Some(p) => format!("Found: {}", p.display()),
-                None => "Not found (needed for .avi -> .webm cutscenes)".to_string(),
-            };
-            ui.colored_label(
-                if self.ffmpeg_found.is_some() { egui::Color32::LIGHT_GREEN } else { egui::Color32::YELLOW },
-                ff_text,
-            );
-            if self.ffmpeg_found.is_none() && ui.add_enabled(!busy, egui::Button::new("Download ffmpeg")).clicked() {
-                self.start_ffmpeg_download(ctx.clone());
-            }
-            if ui.add_enabled(!busy, egui::Button::new("Browse...")).clicked() {
-                if let Some(p) = rfd::FileDialog::new().pick_file() {
-                    self.ffmpeg_path = p.to_string_lossy().into_owned();
-                    self.refresh_status();
+            ui.label("Cutscene converter (ffmpeg):");
+            match &self.ffmpeg_found {
+                Some(p) => {
+                    ui.weak(p.display().to_string());
+                    if ui.add_enabled(!busy, egui::Button::new("Change...")).clicked() {
+                        if let Some(picked) = rfd::FileDialog::new().pick_file() {
+                            self.ffmpeg_path = picked.to_string_lossy().into_owned();
+                            self.refresh_status();
+                        }
+                    }
+                }
+                None => {
+                    if self.options.skip_movies {
+                        ui.weak("Not found (cutscenes skipped)");
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(230, 175, 65),
+                            "Not found (needed for cutscenes)",
+                        );
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Download")).clicked() {
+                        self.start_ffmpeg_download(ctx.clone());
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Browse...")).clicked() {
+                        if let Some(picked) = rfd::FileDialog::new().pick_file() {
+                            self.ffmpeg_path = picked.to_string_lossy().into_owned();
+                            self.refresh_status();
+                        }
+                    }
                 }
             }
         });
     }
 
     fn render_options_section(&mut self, ui: &mut egui::Ui, busy: bool) {
-        ui.label("Build Options:");
-        let opts = &mut self.options;
-        ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.include_t2fix, "Include T2Fix / cam_mod.ini layers if present"));
-        ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.unshadow_tier1, "Restore Remaster TrueType fonts, UI strings & book layouts (Tier 1)"));
-        ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.unshadow_tier2, "Use Remaster HD shared 3D models where available (Tier 2)"));
-        ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.clean_tier3, "Strip dead 32-bit .osm binaries, authoring junk & T1 duplicates (Tier 3)"));
-        ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.skip_movies, "Skip .avi cutscene/briefing conversion (faster test build)"));
+        egui::CollapsingHeader::new("Advanced options")
+            .default_open(false)
+            .show(ui, |ui| {
+                let opts = &mut self.options;
+                ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.include_t2fix, "Include T2Fix patches if installed"));
+                ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.unshadow_tier1, "Use Remastered fonts, menus, and book layouts"));
+                ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.unshadow_tier2, "Use Remastered HD shared models"));
+                ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.clean_tier3, "Remove unused 32-bit binaries and duplicate files"));
+                ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.skip_movies, "Skip cutscene and briefing video conversion"));
+            });
     }
 }
 
@@ -239,9 +258,9 @@ impl eframe::App for InstallerApp {
         let busy = self.shared.lock().unwrap().busy;
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Thief II: The Metal Age — Remastered Installer");
-            ui.label("Packages your Thief II installation into fms/thief_2.kpf for Nightdive's Thief: The Dark Project Remastered.");
-            ui.add_space(8.0);
+            ui.heading("Thief II for Thief Remastered");
+            ui.weak("Builds a playable Thief II campaign inside your Remastered folder.");
+            ui.add_space(10.0);
 
             let mut need_refresh = false;
             egui::Grid::new("paths_grid").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
@@ -266,43 +285,62 @@ impl eframe::App for InstallerApp {
                 self.refresh_status();
             }
 
-            ui.separator();
+            ui.add_space(10.0);
             self.render_ffmpeg_row(ui, ctx, busy);
 
-            ui.separator();
+            ui.add_space(10.0);
             self.render_options_section(ui, busy);
 
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             let can_install = !busy
                 && self.t2_info.valid
                 && self.rem_info.valid
                 && (self.options.skip_movies || self.ffmpeg_found.is_some());
 
             ui.horizontal(|ui| {
-                if ui.add_enabled(can_install, egui::Button::new("Build & Install thief_2.kpf")).clicked() {
+                let button_label = if busy { "Installing..." } else { "Install Thief II" };
+                if ui.add_enabled(can_install, egui::Button::new(button_label)).clicked() {
                     self.start_install(ctx.clone());
                 }
-                if !can_install && !busy && !self.options.skip_movies && self.ffmpeg_found.is_none() {
-                    ui.label("Install or download ffmpeg (or enable Skip movies) to proceed.");
+                if !can_install
+                    && !busy
+                    && self.t2_info.valid
+                    && self.rem_info.valid
+                    && !self.options.skip_movies
+                    && self.ffmpeg_found.is_none()
+                {
+                    ui.weak("Download or locate ffmpeg, or skip videos in Advanced options.");
                 }
             });
 
-            ui.add_space(8.0);
             let s = self.shared.lock().unwrap();
-            ui.add(egui::ProgressBar::new(s.progress).show_percentage());
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                for line in &s.logs {
-                    ui.monospace(line);
-                }
-            });
+            let show_progress = busy || s.progress > 0.0;
+            let show_logs = busy || !s.logs.is_empty();
+            if show_progress || show_logs {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+            }
+            if show_progress {
+                ui.add(egui::ProgressBar::new(s.progress).show_percentage());
+                ui.add_space(4.0);
+            }
+            if show_logs {
+                egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                    for line in &s.logs {
+                        ui.monospace(line);
+                    }
+                });
+            }
         });
     }
 }
 
 pub fn run_gui() -> Result<(), String> {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([680.0, 520.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([660.0, 420.0])
+            .with_min_inner_size([560.0, 340.0]),
         ..Default::default()
     };
     eframe::run_native(

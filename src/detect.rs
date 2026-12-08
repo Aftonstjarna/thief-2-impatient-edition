@@ -80,9 +80,15 @@ pub fn find_ci_path(root: &Path, segments: &[&str]) -> Option<PathBuf> {
 }
 
 pub fn inspect_t2_dir(root: &Path) -> T2InstallInfo {
+    if root.as_os_str().is_empty() {
+        return T2InstallInfo {
+            status_text: "Select your Thief II folder".into(),
+            ..Default::default()
+        };
+    }
     if !root.is_dir() {
         return T2InstallInfo {
-            status_text: "Directory does not exist".into(),
+            status_text: "Folder does not exist".into(),
             ..Default::default()
         };
     }
@@ -131,17 +137,24 @@ pub fn inspect_t2_dir(root: &Path) -> T2InstallInfo {
         || find_ci_path(root, &["cam_mod.ini"]).is_some();
 
     let valid = has_dark_gam && missions_found == T2_MISSION_NUMS.len() && crf_count > 0;
-    let kind = if has_t2fix { "T2Fix-patched" } else { "Stock retail" };
+    let kind = if has_t2fix { "T2Fix detected" } else { "Stock install" };
     let status_text = if valid {
         format!(
-            "Valid ({}) — {}/15 missions, {} CRFs, {} AVI cutscenes",
-            kind, missions_found, crf_count, avi_count
+            "{} · {} missions · {} cutscenes",
+            kind, missions_found, avi_count
         )
     } else {
-        format!(
-            "Incomplete — dark.gam={}, missions={}/15, RES/*.crf={}",
-            has_dark_gam, missions_found, crf_count
-        )
+        let mut missing = Vec::new();
+        if !has_dark_gam {
+            missing.push("dark.gam".to_string());
+        }
+        if missions_found != T2_MISSION_NUMS.len() {
+            missing.push(format!("mission files ({}/15 found)", missions_found));
+        }
+        if crf_count == 0 {
+            missing.push("RES/*.crf".to_string());
+        }
+        format!("Missing: {}", missing.join(", "))
     };
 
     T2InstallInfo {
@@ -156,9 +169,15 @@ pub fn inspect_t2_dir(root: &Path) -> T2InstallInfo {
 }
 
 pub fn inspect_remaster_dir(root: &Path) -> RemasterInstallInfo {
+    if root.as_os_str().is_empty() {
+        return RemasterInstallInfo {
+            status_text: "Select your Thief Remastered folder".into(),
+            ..Default::default()
+        };
+    }
     if !root.is_dir() {
         return RemasterInstallInfo {
-            status_text: "Directory does not exist".into(),
+            status_text: "Folder does not exist".into(),
             ..Default::default()
         };
     }
@@ -171,15 +190,23 @@ pub fn inspect_remaster_dir(root: &Path) -> RemasterInstallInfo {
 
     let valid = has_exe && has_thief_kpf && has_thiefee_kpf;
     let status_text = if valid {
-        format!(
-            "Valid Remastered install (HD mods/thiefee.kpf: {})",
-            if has_mods_thiefee_kpf { "present" } else { "missing" }
-        )
+        if has_mods_thiefee_kpf {
+            "Ready (HD pack detected)".into()
+        } else {
+            "Ready".into()
+        }
     } else {
-        format!(
-            "Incomplete — exe={}, thief.kpf={}, thiefee.kpf={}",
-            has_exe, has_thief_kpf, has_thiefee_kpf
-        )
+        let mut missing = Vec::new();
+        if !has_exe {
+            missing.push("Thief1Remastered.exe");
+        }
+        if !has_thief_kpf {
+            missing.push("thief.kpf");
+        }
+        if !has_thiefee_kpf {
+            missing.push("thiefee.kpf");
+        }
+        format!("Missing: {}", missing.join(", "))
     };
 
     RemasterInstallInfo {
