@@ -80,6 +80,13 @@ On Windows, cross-compilation from Linux is also supported via `cargo-xwin` or G
 
 ---
 
+## Credits & Contributors
+
+- **[@Schnitzee](https://github.com/Schnitzee)** — [Thief2-Remastered-Nightdive](https://github.com/Schnitzee/Thief2-Remastered-Nightdive): runtime testing, Squirrel script fixes, and mission DML/material patches adapted into this installer.
+- **[@petergeneric](https://github.com/petergeneric)** — broader DDS texture conversion support (24-bpp RGB and partial DXT edge blocks, [PR #1](https://github.com/Aftonstjarna/thief-2-impatient-edition/pull/1)).
+
+---
+
 ## AI Notice
 
 This project, its compatibility scripts, and its documentation were created with AI assistance; the maintainer reviews and playtests all output.
