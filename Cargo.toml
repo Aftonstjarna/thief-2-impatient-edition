@@ -1,6 +1,6 @@
 [package]
 name = "t2-re-impatient-installer"
-version = "1.0.0-beta.2"
+version = "1.0.0-beta.3"
 edition = "2021"
 description = "Cross-platform Thief II: The Metal Age -> Thief: The Dark Project Remastered KPF installer & patcher"
 

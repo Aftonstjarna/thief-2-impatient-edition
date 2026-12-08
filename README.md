@@ -14,9 +14,9 @@ No retail *Thief II* assets are bundled in this repository.
 - **Supports Stock & T2Fix Installs**: Automatically imports `RES/*.crf`, `miss*.mis`, `dark.gam`, `motiondb.bin`, `MOVIES/*.avi`, plus optional `cam_mod.ini` / `PATCH/` / `MODS/` / `dbmods/` layers.
 - **Full Remastered Compatibility**:
   - Embeds ported 64-bit Squirrel scripts (`sq_scripts/T2_*.nut`) covering Missions 1–16 + `dark.gam` + T2Fix scripts.
-  - Embeds deferred `DiffDestroy`/`DiffPermit` fixes (`90_fix_diffdestr.dml`) and T1 achievement isolation (`95_undo_t1_ach.dml`).
+  - Embeds deferred `DiffDestroy`/`DiffPermit` fixes (`90_fix_diffdestr.dml`), T1 achievement isolation (`95_undo_t1_ach.dml`), and mission DML/material fixes (*Eavesdropping* listening rooms, *Trail of Blood* blue water opacity/materials, and *Life of the Party* sky/fog).
   - Upgrades `+Receptron` → `++Receptron` in `.dml` patches to prevent engine `ILinkQuery` leaks across mission restarts.
-  - Converts `.dds` textures (including 32-bit uncompressed BGRA `.dds`) → lossless RGBA `.png`.
+  - Converts `.dds` textures (including uncompressed 24/32-bit RGB/BGRA and partial-block DXT1/3/5) → lossless RGBA `.png`.
   - Converts `.avi` briefings/cutscenes → VP9/Opus `.webm` via `ffmpeg` (with built-in static `ffmpeg` downloader).
   - Unshadows Nightdive Remaster TrueType fonts, UI strings, book layouts, and HD 3D models (Tiers 1–2) and strips dead 32-bit `.osm`s / authoring junk / exact duplicates (Tier 3).
 
@@ -61,6 +61,14 @@ On Windows, cross-compilation from Linux is also supported via `cargo-xwin` or G
 ---
 
 ## Changelog
+
+### v1.0.0-beta.3
+- **Broader DDS conversion** ([PR #1](https://github.com/Aftonstjarna/thief-2-impatient-edition/pull/1) by `@petergeneric`): Added support for uncompressed 24-bpp RGB DDS textures, post-decode cropping for DXT1/3/5 textures with non-multiple-of-4 dimensions, overflow guards, and unit tests.
+- **Thief II campaign compatibility fixes** (ported from `Schnitzee/Thief2-Remastered-Nightdive` and verified against retail OSMs):
+  - Added *Life of the Party* night sky/fog DML fix (`miss11`), *Trail of Blood* water bank opacity and animated blue water materials (`miss10` / `WATERHW`), and *Eavesdropping* listening-room DML + `StartingPoint` routing (`miss6`).
+  - Added buffered Karras speech playback (`T2BufferSpeechSchema`, single-speaker Soulforge intro, no attack preemption), `T2RotateLever` for rotate-tweq torch sconces (`miss4`, `miss8`, `miss9`, `miss11`), archetype redirects for `TrapFlags == 0` traps, and direct-trap remapping in `generate_trapflags_dml` (`miss1`).
+  - Improved `CamGrenade`/`CamReturn`, `SecurityDoor`/`InstantiateSuspicious`, `WorkerRobot`, `NoticesPlayerBumps`, `RobotSlayScript`, `CleanUpAttack`, `NumberButton`, `Odometer`, `DoubleButton`, `ConveyorBelt`, `SubDoorJoints`, `SlayFind`/`TrapFindSecret`, `TrapRevert`, `TrapNonFinalComplete`, `TrigOBBPlayer`, `TrigRoomObject`/`TrigRoomDeposit`, `PhysARContact`, `Clock`/`CrazyClock` (`Joint 4`/`Joint 5`), `VisitDecal`, `T2TrigQVar` (save/load subscription + exact decimal suffix modulus), `DewDropGhost`, `M13Goals`, `MrCavador`, `MachineSlot`, `RenewableResource`, and inventory carryover (`ExplosiveCharge`, `FrogEgg`).
+- **Installer cleanup & hardening**: Split monolithic `build_thief2_kpf` and `parse_dark_db` into focused functions, hardened integer overflow guards, enabled `clippy::cognitive_complexity`, and simplified the GUI copy, status feedback, and `Advanced options` layout.
 
 ### v1.0.0-beta.2
 - Fixed `Phantom` (*Trail of Blood*) visibility and fade-in/out lifecycle to match retail Thief II `gen.osm`: `PhantomBegin` teleports via `Route` or `AI_IdleOrgn`, enables `HasRefs`, and smoothly fades `RenderAlpha` `0.0` -> `0.5`; `PhantomEnd` fades `0.5` -> `0.0` and clears `HasRefs`.
