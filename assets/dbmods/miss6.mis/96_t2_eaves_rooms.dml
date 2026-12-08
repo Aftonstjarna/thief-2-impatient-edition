@@ -1,0 +1,22 @@
+DML1
+
+FINGERPRINT
+{
+	QVAR T2origmis == 1
+	NAME 157 "Conversation2"
+	NAME 732 "ListenAtDoor"
+	NAME 1021 "KeySpeech"
+}
+
+#script "squirrel"
+
+// Forward player room transitions from listening rooms to StartingPoint while keeping the VO trigger.
+ObjProp 157 "Scripts"
+{
+	"Script 1" "T2EavesListeningRoom"
+}
+
+ObjProp 732 "Scripts"
+{
+	"Script 1" "T2EavesListeningRoom"
+}

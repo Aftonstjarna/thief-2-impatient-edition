@@ -1,0 +1,15 @@
+DML1
+
+FINGERPRINT
+{
+	QVAR T2origmis == 1
+	NAME 342 "EyeballPlants"
+	NAME 78 "Flow Group 1"
+}
+
+// Increase ordinary blue water surface alpha while preserving authored colors and toxic bank 2.
+TagBlock "WATERBANKS"
+{
+	"color 0 Alpha" 0.65
+	"color 1 Alpha" 0.65
+}

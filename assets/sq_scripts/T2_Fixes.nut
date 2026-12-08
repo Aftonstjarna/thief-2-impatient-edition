@@ -52,6 +52,18 @@ function T2BroadcastControl(self, msgName)
     Link.BroadcastOnAllLinks(self, msgName, "ControlDevice");
 }
 
+// Buffered playback keeps authored speech clips intact when one schema starts the next.
+function T2BufferSpeechSchema(schema, donor)
+{
+    local flags = Property.Get(schema, "SchPlayParams", "Flags");
+    if (typeof flags == "integer" && (flags & 32) != 0)
+    {
+        Property.CopyFrom(schema, "SchPlayParams", donor);
+        Property.Set(schema, "SchPlayParams", "Flags", flags & ~32);
+    }
+    return Property.Get(schema, "SchPlayParams", "Flags");
+}
+
 function T2ParseFrobMask(str)
 {
     local mask = 0;
@@ -238,6 +250,8 @@ T2_CARRY_ITEMS <- {
     Mine = "Mine",
     GasMine = "GasMine",
     CamGrenade = "CameraGrenade",
+    expcharge = "ExplosiveCharge",
+    FrogEgg = "FrogEgg",
     HolyH2O = "HolyH2O"
 };
 

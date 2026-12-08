@@ -395,30 +395,314 @@ class TwoPickDoorTraining extends SqRootScript
 // MISSION 6: Eavesdropping
 // ============================================================================
 
-class SoundGuy extends SqRootScript
+function T2EavesLink(source, tag, destination = 0)
 {
-    function OnMessage()
+    foreach (link in Link.GetAll("ScriptParams", source, destination))
     {
-        local m = message().message.tolower();
-        if (m.find("eaves") != 0 || m.len() < 6)
+        if (LinkTools.LinkGetData(link, "") == tag)
+            return link;
+    }
+    return 0;
+}
+
+class ListenClosely extends SqRootScript
+{
+    function OnSim()
+    {
+        if (!message().starting || self != Object.Named("StartingPoint"))
             return;
-        local idxStr = m.slice(5);
-        local idx = idxStr.tointeger();
-        if (idx < 1 || idx > 9)
+        if (IsDataSet("Variant"))
+        {
+            local key = T2EavesLink(self, "keyobj");
+            if (key)
+                SendMessage(LinkDest(key), "T2EavesVariant", GetData("Variant"));
+        }
+        else
+            Initialize();
+    }
+
+    function Initialize()
+    {
+        if (IsDataSet("Variant"))
+            return true;
+
+        local voice = T2EavesLink(self, "soundset");
+        local key = T2EavesLink(self, "keyobj");
+        local reveal = T2EavesLink(self, "convtrig");
+        if (!voice || !key || !reveal)
+            return false;
+
+        local variant = Data.RandInt(1, 9);
+        local debugVariant = int_ref();
+        if (Engine.ConfigGetInt("eaves", debugVariant) &&
+            debugVariant.tointeger() >= 1 && debugVariant.tointeger() <= 10)
+            variant = debugVariant.tointeger();
+
+        if (!SendMessage(LinkDest(voice), "T2EavesVariant", variant) ||
+            !SendMessage(LinkDest(key), "T2EavesVariant", variant))
+            return false;
+
+        local marker = T2EavesLink(LinkDest(reveal), "", LinkDest(reveal));
+        if (marker)
+            LinkTools.LinkSetData(marker, "", variant.tostring());
+        SetData("Variant", variant);
+        return true;
+    }
+
+    function OnT2EavesEnter()
+    {
+        if (Quest.Get("goal_state_0") != 0 || IsDataSet("Line") || !Initialize())
+            return;
+        local bell = T2EavesLink(message().from, "convobj");
+        if (bell)
+            PlayLine(LinkDest(bell));
+    }
+
+    function OnT2EavesLeave()
+    {
+        if (!IsDataSet("Line") || Quest.Get("goal_state_0") != 0)
             return;
 
-        foreach (lnk in Link.GetAll("ScriptParams", self))
+        ClearData("Line");
+        ClearData("Schema");
+        Sound.HaltSchema(self);
+        Quest.Set("goal_state_0", 3);
+    }
+
+    function PlayLine(node)
+    {
+        local link = Link.GetOne("SoundDescription", node);
+        if (!link)
+            return;
+        local schema = LinkDest(link);
+        if (Object.InheritsFrom(schema, "KARRAS_SCRIPTED"))
+            T2BufferSpeechSchema(schema, "KARRAS_SCRIPTED");
+        SetData("Line", node);
+        SetData("Schema", schema);
+        if (!Sound.PlaySchemaAmbient(self, schema))
         {
-            local d = LinkTools.LinkGetData(lnk, "").tostring();
-            if (d.find(idxStr) == 0 && !(idx == 1 && d.find("10") == 0))
+            ClearData("Line");
+            ClearData("Schema");
+        }
+    }
+
+    function OnSchemaDone()
+    {
+        if (!IsDataSet("Schema") ||
+            Object.GetName(GetData("Schema")).tolower() != message().name.tolower())
+            return;
+
+        local node = GetData("Line");
+        ClearData("Schema");
+
+        // The key-location line has the authored self-link.
+        if (Link.AnyExist("ScriptParams", node, node) && Quest.Get("goal_state_0") == 0)
+        {
+            Quest.Set("goal_state_0", 1);
+            Quest.Set("goal_visible_1", 1);
+            local key = LinkDest(T2EavesLink(self, "keyobj"));
+            if (Link.AnyExist("Contains", Object.Named("Player"), key))
+                SendMessage(key, "HeardIt");
+            local wax = T2EavesLink(self, "waxobject");
+            if (wax)
             {
-                local schemaName = d.slice(idxStr.len());
-                local snd = Object.Named(schemaName);
-                local dst = LinkDest(lnk);
-                if (snd != 0 && dst != 0 && !Link.AnyExist("SoundDescription", dst, snd))
-                    Link.Create("SoundDescription", dst, snd);
+                SendMessage(LinkDest(wax), "HeardIt");
+                Quest.Set("goal_visible_3", 1);
+            }
+            if (Quest.Get("goal_state_1") == 1)
+                Quest.Set("goal_visible_2", 1);
+        }
+
+        local next = T2EavesLink(node, "convcont");
+        if (next)
+            PostMessage(self, "T2EavesNext", LinkDest(next));
+        else
+        {
+            ClearData("Line");
+            if (Quest.Get("goal_state_0") == 1)
+                SetOneShotTimer("KeyHint", 1.0);
+        }
+    }
+
+    function OnT2EavesNext()
+    {
+        if (IsDataSet("Line"))
+            PlayLine(message().data);
+    }
+
+    function OnTimer()
+    {
+        if (message().name == "KeyHint")
+            Sound.PlaySchemaAmbient(self, "gar0607");
+    }
+
+    function OnT2EavesWaxChanged()
+    {
+        local player = Object.Named("Player");
+        local current = T2EavesLink(self, "waxobject");
+        if (current)
+            Link.Destroy(current);
+
+        foreach (link in Link.GetAll("Contains", player))
+        {
+            local wax = LinkDest(link);
+            if (!Object.InheritsFrom(wax, "GoodWax"))
+                continue;
+            local waxLink = Link.Create("ScriptParams", self, wax);
+            if (waxLink)
+                LinkTools.LinkSetData(waxLink, "", "waxobject");
+            Quest.Set("goal_state_2", 1);
+            if (Quest.Get("goal_state_0") == 1)
+            {
+                SendMessage(wax, "HeardIt");
+                Quest.Set("goal_visible_3", 1);
+            }
+            if (!IsDataSet("WaxHintPlayed"))
+            {
+                SetData("WaxHintPlayed", true);
+                Sound.PlaySchemaAmbient(self, "gar0617");
+            }
+            return;
+        }
+        Quest.Set("goal_state_2", 0);
+    }
+
+    function OnT2EavesBadKey()
+    {
+        if (Quest.Get("goal_state_0") == 1)
+        {
+            local hint = Link.GetOne("SoundDescription", message().from);
+            if (hint)
+                Sound.PlaySchemaAmbient(self, LinkDest(hint));
+        }
+    }
+}
+
+class T2EavesListeningRoom extends SqRootScript
+{
+    function OnPlayerRoomEnter()
+    {
+        PostMessage("StartingPoint", "T2EavesEnter");
+    }
+
+    function OnPlayerRoomExit()
+    {
+        local room = message().ToObjId;
+        if (room == 0 || !T2EavesLink(room, "convroom", room))
+            PostMessage("StartingPoint", "T2EavesLeave");
+    }
+}
+
+class SoundGuy extends SqRootScript
+{
+    function OnT2EavesVariant()
+    {
+        local prefix = message().data.tostring();
+        foreach (link in Link.GetAll("ScriptParams", self))
+        {
+            local data = LinkTools.LinkGetData(link, "");
+            if (data == null || data.len() <= prefix.len() ||
+                data.slice(0, prefix.len()) != prefix ||
+                (data[prefix.len()] >= 48 && data[prefix.len()] <= 57))
+                continue;
+
+            local schema = Object.Named(data.slice(prefix.len()));
+            if (schema)
+            {
+                local node = LinkDest(link);
+                if (!Link.AnyExist("SoundDescription", node, schema))
+                    Link.Create("SoundDescription", node, schema);
+                Reply(Link.AnyExist("SoundDescription", node, schema));
+            }
+            return;
+        }
+    }
+}
+
+class KeyGuy extends SqRootScript
+{
+    function OnT2EavesVariant()
+    {
+        // Original room objects containing the ten authored decoy positions.
+        local returnRooms = ["Acolytes", "Barracks", "UpperCathedral", "RobotVoiceover", "EastTop",
+            "WestTop", "Shack", "CenterSanct", "Closet1", "Catacombs"];
+        local room = Object.Named(returnRooms[message().data.tointeger() - 1]);
+        if (IsDataSet("Placed"))
+        {
+            if (!IsDataSet("ReturnRoom"))
+                SetData("ReturnRoom", room);
+            Reply(true);
+            return;
+        }
+
+        local replacement = T2EavesLink(self, message().data.tostring());
+        if (!replacement)
+            return;
+        local decoy = LinkDest(replacement);
+        local containing = Link.GetOne("~Contains", decoy);
+        local result;
+        if (containing)
+        {
+            local owner = LinkDest(containing);
+            result = Container.Add(self, owner, Container.IsHeld(owner, decoy), 0);
+        }
+        else
+            result = Object.Teleport(self, vector(), vector(), decoy);
+        if (result < 0)
+            return;
+
+        Object.Destroy(decoy);
+        SetData("Placed", true);
+        SetData("ReturnRoom", room);
+        SetData("CurrentRoom", room);
+        Reply(true);
+    }
+
+    function OnHeardIt()
+    {
+        Property.SetSimple(self, "GameName", "Name_SDBoxKey");
+    }
+
+    function OnContained()
+    {
+        if (message().container != Object.Named("Player"))
+            return;
+        if (message().event == eContainsEvent.kContainAdd)
+        {
+            SetData("WasHeld", true);
+            if (Quest.Get("goal_state_0") == 1)
+            {
+                OnHeardIt();
+                local hint = T2EavesLink(self, "returnme");
+                if (hint)
+                    Sound.PlaySchemaAmbient(self, LinkDest(hint));
             }
         }
+        PostMessage(self, "T2EavesCheckReturn");
+    }
+
+    function OnObjRoomTransit()
+    {
+        SetData("CurrentRoom", message().ToObjId);
+        if (IsDataSet("WasHeld"))
+            PostMessage(self, "T2EavesCheckReturn");
+    }
+
+    function OnT2EavesCheckReturn()
+    {
+        if (!IsDataSet("WasHeld") || !IsDataSet("ReturnRoom") || !GetData("ReturnRoom"))
+            return;
+        local returned = IsDataSet("CurrentRoom") && GetData("CurrentRoom") == GetData("ReturnRoom") &&
+            !Link.AnyExist("Contains", Object.Named("Player"), self);
+        Quest.Set("goal_state_3", returned ? 1 : 0);
+    }
+
+    function OnFrobToolEnd()
+    {
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (!aborted && message().DstObjId)
+            PostMessage(message().DstObjId, "RealKeyFrob");
     }
 }
 
@@ -426,14 +710,16 @@ class BadKey extends SqRootScript
 {
     function OnContained()
     {
-        if (message().event != 3 && message().container == Object.Named("Player"))
-            PostMessage(message().container, "BadKey");
+        if (message().event == eContainsEvent.kContainAdd && message().container == Object.Named("Player"))
+            PostMessage("StartingPoint", "T2EavesBadKey");
     }
 
     function OnFrobToolEnd()
     {
-        if (message().DstObjId != 0)
-            PostMessage(message().DstObjId, "fakekeyfrob");
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (!aborted && message().DstObjId)
+            PostMessage(message().DstObjId, "FakeKeyFrob");
     }
 }
 
@@ -441,565 +727,70 @@ class PuttyKnife extends SqRootScript
 {
     function OnFrobToolEnd()
     {
-        if (message().DstObjId != 0)
-            PostMessage(message().DstObjId, "puttyknifefrob");
-    }
-}
-
-class KeyGuy extends SqRootScript
-{
-    function GetRoomPtr(tag)
-    {
-        foreach (lnk in Link.GetAll("ScriptParams", self))
-        {
-            if (LinkTools.LinkGetData(lnk, "") == tag)
-                return LinkDest(lnk);
-        }
-        return 0;
-    }
-
-    function SetRoomPtr(tag, roomObj)
-    {
-        foreach (lnk in Link.GetAll("ScriptParams", self))
-        {
-            if (LinkTools.LinkGetData(lnk, "") == tag)
-                Link.Destroy(lnk);
-        }
-        if (roomObj != 0 && Object.Exists(roomObj))
-        {
-            local lnk = Link.Create("ScriptParams", self, roomObj);
-            LinkTools.LinkSetData(lnk, "", tag);
-        }
-    }
-
-    function CheckReturned()
-    {
-        local rightRm = GetRoomPtr("keyrightroom");
-        local curRm = GetRoomPtr("keycurroom");
-        local player = Object.Named("Player");
-        if (rightRm != 0 && rightRm == curRm && (player == 0 || !Link.AnyExist("Contains", player, self)))
-            Quest.Set("goal_state_3", 1, 0);
-        else
-            Quest.Set("goal_state_3", 0, 0);
-    }
-
-    function OnSim()
-    {
-        if (message().starting)
-        {
-            SetData("Eavesdropped", 0);
-            SetData("SaidReturn", 0);
-        }
-    }
-
-    function OnMessage()
-    {
-        local m = message().message.tolower();
-        if (m.find("eaves") == 0 && m.len() >= 6)
-        {
-            local idxStr = m.slice(5);
-            foreach (lnk in Link.GetAll("ScriptParams", self))
-            {
-                if (LinkTools.LinkGetData(lnk, "").tostring() == idxStr)
-                {
-                    local fake = LinkDest(lnk);
-                    if (fake != 0 && Object.Exists(fake))
-                    {
-                        Object.Teleport(self, Object.Position(fake), Object.Facing(fake));
-                        foreach (clnk in Link.GetAll("~Contains", fake))
-                        {
-                            local holder = LinkDest(clnk);
-                            local cdata = LinkTools.LinkGetData(clnk, "");
-                            local nlnk = Link.Create("Contains", holder, self);
-                            LinkTools.LinkSetData(nlnk, "", cdata);
-                        }
-                        Object.Destroy(fake);
-                    }
-                    SetRoomPtr("keyrightroom", GetRoomPtr("keycurroom"));
-                    break;
-                }
-            }
-        }
-        else if (m == "heardit")
-        {
-            if (!IsDataSet("Eavesdropped") || GetData("Eavesdropped").tointeger() == 0)
-            {
-                SetData("Eavesdropped", 1);
-                Property.SetSimple(self, "GameName", "Name_SDBoxKey");
-            }
-        }
-    }
-
-    function OnObjRoomTransit()
-    {
-        if (GetRoomPtr("keycurroom") != message().ToObjId)
-            SetRoomPtr("keycurroom", message().ToObjId);
-        CheckReturned();
-    }
-
-    function OnContained()
-    {
-        if (message().event != 3 && message().container == Object.Named("Player"))
-        {
-            CheckReturned();
-            PostMessage(message().container, "gotthekey");
-            if (!IsDataSet("SaidReturn") || GetData("SaidReturn").tointeger() == 0)
-            {
-                SetData("SaidReturn", 1);
-                if (Quest.Get("goal_state_0") != 0)
-                {
-                    foreach (lnk in Link.GetAll("ScriptParams", self))
-                    {
-                        if (LinkTools.LinkGetData(lnk, "") == "returnme")
-                        {
-                            Sound.PlaySchemaAtObject(self, LinkDest(lnk), message().container, 0);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        else if (message().event == 3)
-        {
-            CheckReturned();
-        }
-    }
-
-    function OnFrobToolEnd()
-    {
-        if (message().DstObjId != 0)
-            PostMessage(message().DstObjId, "realkeyfrob");
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (!aborted && message().DstObjId)
+            PostMessage(message().DstObjId, "PuttyKnifeFrob");
     }
 }
 
 class WaxCube extends SqRootScript
 {
-    function SetModelIdx(idx)
+    function OnRealKeyFrob() { PressKey(message().from); }
+    function OnFakeKeyFrob() { PressKey(message().from); }
+
+    function PressKey(key)
     {
-        if (Property.Possessed(self, "CfgTweqModels"))
+        local kind = 0;
+        if (key && Object.InheritsFrom(key, "Key"))
+            kind = T2EavesLink(self, "realkey", key) ? 2 : 1;
+
+        SetData("Impression", kind);
+        local combineType = kind && Property.Possessed(key, "CombineType")
+            ? Property.Get(key, "CombineType") : "";
+        SetData("CombineType", kind ? combineType + "wax" : "blank");
+        local model = Property.Get(self, "CfgTweqModels", "Model " + kind);
+        if (typeof model == "string" && model.len())
+            Property.SetSimple(self, "ModelName", model);
+
+        if (kind == 2)
         {
-            local mdl = Property.Get(self, "CfgTweqModels", "Model " + idx).tostring();
-            if (mdl != "")
-                Property.SetSimple(self, "ModelName", mdl);
+            Quest.Set("goal_state_1", 1);
+            if (Quest.Get("goal_visible_1") == 1)
+                Quest.Set("goal_visible_2", 1);
+        }
+        else if (kind == 1 && !IsDataSet("BadHintPlayed"))
+        {
+            SetData("BadHintPlayed", true);
+            local hint = T2EavesLink(self, "screwed");
+            if (hint)
+                Sound.PlaySchemaAmbient(self, LinkDest(hint));
         }
     }
 
-    function GetCombineType(obj)
+    function OnPuttyKnifeFrob()
     {
-        if (obj != 0 && Property.Possessed(obj, "CombineType"))
-            return Property.Get(obj, "CombineType").tostring();
-        return "blankbad";
-    }
-
-    function MakeBlankPrint()
-    {
-        SetModelIdx(0);
-        SetData("PrintType", 0);
-        SetData("PrintName", "blank");
-    }
-
-    function MakeBadPrint(key)
-    {
-        SetModelIdx(1);
-        SetData("PrintType", 1);
-        SetData("PrintName", GetCombineType(key) + "wax");
-        if (Quest.Get("goal_state_0") == 1 && (!IsDataSet("ScrewedUp") || GetData("ScrewedUp").tointeger() == 0))
-        {
-            foreach (lnk in Link.GetAll("ScriptParams", self))
-            {
-                if (LinkTools.LinkGetData(lnk, "") == "screwed")
-                {
-                    Sound.PlaySchemaAtObject(self, LinkDest(lnk), self, 0);
-                    break;
-                }
-            }
-            SetData("ScrewedUp", 1);
-        }
-    }
-
-    function MakeGoodPrint(key)
-    {
-        SetModelIdx(2);
-        SetData("PrintType", 2);
-        SetData("PrintName", GetCombineType(key) + "wax");
-        if (Quest.Get("goal_visible_1") == 1)
-            Quest.Set("goal_visible_2", 1, 0);
-        Quest.Set("goal_state_1", 1, 0);
-    }
-
-    function OnSim()
-    {
-        if (message().starting)
-        {
-            SetData("PrintType", 0);
-            SetData("PrintName", "blank");
-            SetData("ScrewedUp", 0);
-        }
-    }
-
-    function OnMessage()
-    {
-        local m = message().message.tolower();
-        if (m == "realkeyfrob" || m == "fakekeyfrob")
-        {
-            local key = message().from;
-            if (key == 0 || !Object.InheritsFrom(key, "Key"))
-            {
-                MakeBlankPrint();
-                return;
-            }
-            local isReal = false;
-            foreach (lnk in Link.GetAll("ScriptParams", self, key))
-            {
-                if (LinkTools.LinkGetData(lnk, "") == "realkey")
-                {
-                    isReal = true;
-                    break;
-                }
-            }
-            if (isReal)
-                MakeGoodPrint(key);
-            else
-                MakeBadPrint(key);
-        }
-        else if (m == "puttyknifefrob")
-        {
-            local knife = message().from;
-            local carrier = (knife != 0 && Link.AnyExist("~Contains", knife)) ? LinkDest(Link.GetOne("~Contains", knife)) : Object.Named("Player");
-            local pt = IsDataSet("PrintType") ? GetData("PrintType").tointeger() : 0;
-            local archName = (pt == 2) ? "GoodWax" : (pt == 1 ? "BadWax" : "JunkWax");
-            local arch = Object.Named(archName);
-            if (arch != 0 && carrier != 0)
-            {
-                local wax = Object.Create(arch);
-                local pname = IsDataSet("PrintName") ? GetData("PrintName").tostring() : "blank";
-                Property.SetSimple(wax, "CombineType", pname);
-                if (pt == 2)
-                {
-                    if (Quest.Get("goal_state_0") == 1)
-                        Property.SetSimple(wax, "GameName", "Name_WaxBankKey");
-                    foreach (lnk in Link.GetAll("ScriptParams", self))
-                    {
-                        if (LinkTools.LinkGetData(lnk, "") == "havewax")
-                        {
-                            local nl = Link.Create("ScriptParams", wax, LinkDest(lnk));
-                            LinkTools.LinkSetData(nl, "", "havewax");
-                        }
-                    }
-                }
-                Container.Add(wax, carrier, 0, 1);
-            }
-            MakeBlankPrint();
-        }
-    }
-}
-
-class ListenClosely extends SqRootScript
-{
-    function SetPtr(tag, target)
-    {
-        foreach (lnk in Link.GetAll("ScriptParams", self))
-        {
-            if (LinkTools.LinkGetData(lnk, "") == tag)
-                Link.Destroy(lnk);
-        }
-        if (target != 0 && Object.Exists(target))
-        {
-            local lnk = Link.Create("ScriptParams", self, target);
-            LinkTools.LinkSetData(lnk, "", tag);
-        }
-    }
-
-    function GetPtr(tag)
-    {
-        foreach (lnk in Link.GetAll("ScriptParams", self))
-        {
-            if (LinkTools.LinkGetData(lnk, "") == tag)
-                return LinkDest(lnk);
-        }
-        return 0;
-    }
-
-    function FindTaggedLink(obj, tag)
-    {
-        foreach (lnk in Link.GetAll("ScriptParams", obj))
-        {
-            if (LinkTools.LinkGetData(lnk, "") == tag)
-                return LinkDest(lnk);
-        }
-        return 0;
-    }
-
-    function HasKey()
-    {
-        local k = GetPtr("keyobject");
-        return k != 0 && Object.Exists(k) && Link.AnyExist("Contains", self, k);
-    }
-
-    function HasWax()
-    {
-        local w = GetPtr("waxobject");
-        return w != 0 && Object.Exists(w) && Link.AnyExist("Contains", self, w);
-    }
-
-    function PlayContextVO(stage)
-    {
-        local heard = IsDataSet("FinishedConversation") ? GetData("FinishedConversation").tointeger() : 0;
-        local haveWax = HasWax();
-        local haveKey = HasKey();
-
-        if (stage == 1)
-        {
-            if (heard != 0 && !haveWax && !haveKey)
-            {
-                local vo = Object.Named("gar0607");
-                if (vo != 0)
-                    Sound.PlaySchemaAtObject(self, vo, self, 0);
-                return;
-            }
-            if (haveKey)
-            {
-                local keyObj = GetPtr("keyobject");
-                local s = FindTaggedLink(keyObj, "gotkey");
-                if (s != 0)
-                {
-                    Sound.PlaySchemaAtObject(self, s, self, 0);
-                    SetData("PlayedHaveKey", 1);
-                    return;
-                }
-            }
-            SetOneShotTimer("DummySounds2", 3.5);
-        }
-        else if (stage == 2)
-        {
-            if (haveWax)
-            {
-                local waxObj = GetPtr("waxobject");
-                local s = FindTaggedLink(waxObj, "havewax");
-                if (s != 0)
-                    Sound.PlaySchemaAtObject(self, s, self, 0);
-            }
-        }
-    }
-
-    function OnBeginScript()
-    {
-        SetPtr("playroomloc", 0);
-    }
-
-    function OnSim()
-    {
-        if (!message().starting)
+        local held = Link.GetOne("~Contains", message().from);
+        if (!held)
             return;
-
-        SetData("FinishedConversation", 0);
-        SetData("StartedConversation", 0);
-        SetData("PathNumber", 0);
-        SetData("PlayedHaveKey", 0);
-        SetData("PlayedWon", 0);
-        SetData("OughtaDoIt", 0);
-
-        if (self != Object.Named("Player"))
+        local owner = LinkDest(held);
+        local kind = IsDataSet("Impression") ? GetData("Impression") : 0;
+        local archetypes = ["JunkWax", "BadWax", "GoodWax"];
+        local wax = Object.Create(archetypes[kind]);
+        if (!wax)
+            return;
+        Property.SetSimple(wax, "CombineType", IsDataSet("CombineType") ? GetData("CombineType") : "blank");
+        if (kind == 2)
         {
-            local path = Data.RandInt(1, 9);
-            if (Engine.ConfigIsDefined("eaves"))
+            local hint = T2EavesLink(self, "havewax");
+            if (hint)
             {
-                local ref = int_ref();
-                Engine.ConfigGetInt("eaves", ref);
-                local cfg = ref.tointeger();
-                if (cfg >= 1 && cfg <= 9)
-                    path = cfg;
-            }
-            SetData("PathNumber", path);
-
-            foreach (lnk in Link.GetAll("ScriptParams", self))
-            {
-                local tag = LinkTools.LinkGetData(lnk, "").tostring();
-                local dst = LinkDest(lnk);
-                if (dst == 0)
-                    continue;
-                if (tag == "convtrig")
-                {
-                    if (Link.AnyExist("ScriptParams", dst, dst))
-                        LinkTools.LinkSetData(Link.GetOne("ScriptParams", dst, dst), "", path);
-                }
-                else if (tag == "soundset")
-                {
-                    PostMessage(dst, "eaves" + path);
-                }
-                else if (tag == "keyobj")
-                {
-                    SetPtr("keyobject", dst);
-                    PostMessage(dst, "eaves" + path);
-                }
+                local hintLink = Link.Create("ScriptParams", wax, LinkDest(hint));
+                if (hintLink)
+                    LinkTools.LinkSetData(hintLink, "", "havewax");
             }
         }
-    }
-
-    function OnObjRoomTransit()
-    {
-        local toRoom = message().ToObjId;
-        SetPtr("playroomloc", toRoom);
-
-        local started = IsDataSet("StartedConversation") ? GetData("StartedConversation").tointeger() : 0;
-        local finished = IsDataSet("FinishedConversation") ? GetData("FinishedConversation").tointeger() : 0;
-
-        if (started != finished)
-        {
-            Quest.Set("goal_state_0", 3, 0);
-        }
-        else if (started == 0 && Quest.Get("goal_state_0") == 0 && toRoom != 0)
-        {
-            local isConvRoom = false;
-            foreach (lnk in Link.GetAll("ScriptParams", toRoom, toRoom))
-            {
-                if (LinkTools.LinkGetData(lnk, "") == "convroom")
-                {
-                    isConvRoom = true;
-                    break;
-                }
-            }
-            if (isConvRoom)
-            {
-                SetData("StartedConversation", 1);
-                local convObj = FindTaggedLink(toRoom, "convobj");
-                SetPtr("converobject", convObj);
-                if (convObj != 0 && Link.AnyExist("SoundDescription", convObj))
-                {
-                    local snd = LinkDest(Link.GetOne("SoundDescription", convObj));
-                    if (snd != 0)
-                    {
-                        Sound.PlaySchemaAmbient(self, snd, 0);
-                        SetPtr("bellsound", snd);
-                    }
-                }
-            }
-        }
-    }
-
-    function OnSchemaDone()
-    {
-        local convObj = GetPtr("converobject");
-        local bellSnd = GetPtr("bellsound");
-        local doneSchema = Object.Named(message().name);
-
-        if ((convObj != 0 && message().targetObject == convObj) || (bellSnd != 0 && doneSchema != 0 && doneSchema == bellSnd))
-        {
-            if (convObj != 0 && Link.AnyExist("ScriptParams", convObj, convObj))
-            {
-                local p = LinkTools.LinkGetData(Link.GetOne("ScriptParams", convObj, convObj), "").tointeger();
-                SetData("PathNumber", p);
-                SetData("FinishedConversation", 1);
-                Quest.Set("goal_visible_1", 1, 0);
-                Quest.Set("goal_state_0", 1, 0);
-
-                if (HasWax())
-                {
-                    Quest.Set("goal_visible_2", 1, 0);
-                    Quest.Set("goal_visible_3", 1, 0);
-                    PostMessage(GetPtr("waxobject"), "heardit");
-                }
-                SetOneShotTimer("DummySounds", 1.5);
-                if (HasKey())
-                    PostMessage(GetPtr("keyobject"), "heardit");
-            }
-
-            local next = (convObj != 0) ? FindTaggedLink(convObj, "convcont") : 0;
-            SetPtr("converobject", next);
-            if (next != 0 && Link.AnyExist("SoundDescription", next))
-            {
-                local snd = LinkDest(Link.GetOne("SoundDescription", next));
-                if (snd != 0)
-                {
-                    Sound.PlaySchemaAtObject(self, snd, next, 0);
-                    SetPtr("bellsound", snd);
-                }
-            }
-            else
-            {
-                SetPtr("bellsound", 0);
-            }
-        }
-        else if (IsDataSet("PlayedHaveKey") && GetData("PlayedHaveKey").tointeger() == 1)
-        {
-            SetData("PlayedHaveKey", 2);
-            if (!HasWax())
-            {
-                local k = GetPtr("keyobject");
-                local s = (k != 0) ? FindTaggedLink(k, "getwax") : 0;
-                if (s != 0)
-                    Sound.PlaySchemaAtObject(self, s, self, 0);
-            }
-        }
-    }
-
-    function OnTimer()
-    {
-        if (message().name == "DummySounds")
-            PlayContextVO(1);
-        else if (message().name == "DummySounds2")
-            PlayContextVO(2);
-    }
-
-    function OnMessage()
-    {
-        local m = message().message.tolower();
-        local fin = IsDataSet("FinishedConversation") ? GetData("FinishedConversation").tointeger() : 0;
-        if (m == "gotthekey")
-        {
-            SetPtr("keyobject", message().from);
-            if (fin != 0 && message().from != 0)
-                PostMessage(message().from, "heardit");
-        }
-        else if (m == "gotthewax")
-        {
-            SetPtr("waxobject", message().from);
-            if (fin != 0)
-            {
-                if (message().from != 0)
-                    PostMessage(message().from, "heardit");
-                Quest.Set("goal_visible_2", 1, 0);
-                Quest.Set("goal_visible_3", 1, 0);
-            }
-            Quest.Set("goal_state_2", 1, 0);
-        }
-        else if (m == "lostthewax")
-        {
-            SetPtr("waxobject", 0);
-            Quest.Set("goal_state_2", 0, 0);
-        }
-        else if (m == "badkey")
-        {
-            local pnum = IsDataSet("PathNumber") ? GetData("PathNumber").tointeger() : 0;
-            if (pnum != 0 && GetPtr("keyobject") == 0 && message().from != 0 && Link.AnyExist("SoundDescription", message().from))
-            {
-                local snd = LinkDest(Link.GetOne("SoundDescription", message().from));
-                if (snd != 0)
-                    Sound.PlaySchemaAtObject(self, snd, self, 0);
-            }
-        }
-    }
-
-    function OnQuestChange()
-    {
-        if (message().m_pName.tolower() == "goal_state_2" && message().m_newValue == 1 &&
-            (!IsDataSet("OughtaDoIt") || GetData("OughtaDoIt").tointeger() == 0))
-        {
-            SetData("OughtaDoIt", 1);
-            local vo = Object.Named("gar0617");
-            if (vo != 0)
-                Sound.PlaySchemaAtObject(self, vo, self, 0);
-        }
-
-        if ((!IsDataSet("PlayedWon") || GetData("PlayedWon").tointeger() == 0) &&
-            Quest.Get("goal_state_0") == 1 && Quest.Get("goal_state_1") == 1 &&
-            Quest.Get("goal_state_2") == 1 && Quest.Get("goal_state_3") == 1 &&
-            (Quest.Get("goal_state_4") == 1 || Quest.Get("goal_state_5") == 1))
-        {
-            SetData("PlayedWon", 1);
-            local vo = Object.Named("gar0618");
-            if (vo != 0)
-                Sound.PlaySchemaAtObject(self, vo, self, 0);
-        }
+        if (Container.Add(wax, owner, 0, 0) < 0)
+            Object.Destroy(wax);
     }
 }

@@ -170,70 +170,92 @@ class CamGrenade extends SqRootScript
 {
     function OnBeginScript()
     {
-        if (!IsDataSet("AmContained"))
-        {
-            local player = T2FindPlayer();
-            local held = (player != 0 && Container.IsHeld(player, self));
-            SetData("AmContained", held ? 1 : 0);
-        }
+        Physics.SubscribeMsg(self, 8); // PhysFellAsleep
+        ScheduleSettleCheck();
+    }
+
+    function OnEndScript()
+    {
+        Physics.UnsubscribeMsg(self, 8);
+        ReturnCam();
+    }
+
+    function OnFrobInvEnd()
+    {
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (!aborted && message().Frobber == T2FindPlayer())
+            ScheduleSettleCheck();
     }
 
     function OnContained()
     {
-        local ev = message().event;
-        if (ev == 3)
+        if (message().event == eContainsEvent.kContainAdd || message().event == eContainsEvent.kContainCombine)
         {
-            // Removed / thrown from container
-            SetData("AmContained", 0);
-            Physics.SubscribeMsg(self, ePhysScriptMsgType.kCollisionMsg);
-            SetOneShotTimer("velcheck", 0.25);
-        }
-        else if (ev == 2 || ev == 4)
-        {
-            SetData("AmContained", 1);
-            ClearData("CamActive");
-            Physics.UnsubscribeMsg(self, ePhysScriptMsgType.kCollisionMsg);
+            if (IsDataSet("SettleCheck"))
+            {
+                KillTimer(GetData("SettleCheck"));
+                ClearData("SettleCheck");
+            }
             ReturnCam();
         }
     }
 
-    function ActivateCamera()
+    function OnPhysFellAsleep()
     {
-        if (IsDataSet("CamActive") || !Object.Exists(self))
-            return;
-        if (IsDataSet("AmContained") && GetData("AmContained") == 1)
-            return;
-        SetData("CamActive", 1);
-        Physics.UnsubscribeMsg(self, ePhysScriptMsgType.kCollisionMsg);
-        Camera.DynamicAttach(self);
-        T2BroadcastSchema(self, "camera_on");
-    }
-
-    function OnPhysCollision()
-    {
-        if (!IsDataSet("AmContained") || GetData("AmContained") == 0)
-            SetOneShotTimer("velcheck", 0.15);
+        local player = T2FindPlayer();
+        local throwLink = FindThrow(player);
+        if (throwLink)
+            StartViewing(player, throwLink);
     }
 
     function OnTimer()
     {
-        if (message().name != "velcheck")
+        if (message().name != "CheckOrbVelocity")
             return;
-        if (IsDataSet("AmContained") && GetData("AmContained") == 1)
+        ClearData("SettleCheck");
+
+        local player = T2FindPlayer();
+        local throwLink = FindThrow(player);
+        if (!throwLink || !Physics.HasPhysics(self))
             return;
+
         local vel = vector();
         Physics.GetVelocity(self, vel);
-        local speedSq = vel.x * vel.x + vel.y * vel.y + vel.z * vel.z;
-        if (speedSq < 0.25)
-            ActivateCamera();
+        if (vel.Dot(vel) < 4.0)
+            StartViewing(player, throwLink);
         else
-            SetOneShotTimer("velcheck", 0.2);
+            ScheduleSettleCheck();
+    }
+
+    function FindThrow(player)
+    {
+        if (!player || Link.AnyExist("~Contains", self))
+            return 0;
+        return Link.GetOne("CulpableFor", player, self);
+    }
+
+    function ScheduleSettleCheck()
+    {
+        if (!IsDataSet("SettleCheck"))
+            SetData("SettleCheck", SetOneShotTimer("CheckOrbVelocity", 1.0));
+    }
+
+    function StartViewing(player, throwLink)
+    {
+        Camera.DynamicAttach(self);
+        if (Camera.GetCameraParent() != self)
+            return;
+
+        Link.Destroy(throwLink);
+        DrkPowerups.TriggerWorldFlash(player);
+        T2BroadcastSchema(self, "camera_on");
     }
 
     function ReturnCam()
     {
         if (Camera.IsRemote() && Camera.GetCameraParent() == self)
-            Camera.ForceCameraReturn();
+            Camera.CameraReturn(self);
     }
 
     function OnFrobWorldEnd() { ReturnCam(); }
@@ -243,15 +265,20 @@ class CamGrenade extends SqRootScript
 
 class CamReturn extends SqRootScript
 {
-    function CheckReturn()
+    function OnDamage()
     {
-        if (Camera.IsRemote())
-            Camera.ForceCameraReturn();
+        if (message().damage <= 0 || self != T2FindPlayer() || !Camera.IsRemote())
+            return;
+        local orb = Camera.GetCameraParent();
+        if (orb != 0 && Object.InheritsFrom(orb, "CameraGrenade"))
+            Camera.CameraReturn(orb);
     }
 
-    function OnDamage() { CheckReturn(); }
-    function OnSlain() { CheckReturn(); }
-    function OnFrobInvEnd() { CheckReturn(); }
+    function OnSlain()
+    {
+        if (self == T2FindPlayer() && Camera.IsRemote())
+            Camera.ForceCameraReturn();
+    }
 }
 
 class TimedPotion extends SqRootScript
@@ -774,8 +801,33 @@ class SecurityDoor extends SqRootScript
 {
     function OnSim()
     {
-        if (message().starting && !IsDataSet("StartDoorState"))
-            SetData("StartDoorState", Door.GetDoorState(self));
+        if (!message().starting || IsDataSet("InitialDoorOpen"))
+            return;
+
+        local state = Door.GetDoorState(self);
+        switch (state)
+        {
+            case eDoorStatus.kDoorOpen:
+            case eDoorStatus.kDoorOpening:
+                SetData("InitialDoorOpen", 1);
+                break;
+            case eDoorStatus.kDoorClosed:
+            case eDoorStatus.kDoorClosing:
+                SetData("InitialDoorOpen", 0);
+                break;
+        }
+    }
+
+    function OnDoorOpen() { UpdateSuspicion(true); }
+    function OnDoorClose() { UpdateSuspicion(false); }
+
+    function UpdateSuspicion(open)
+    {
+        if (!Property.Possessed(self, "SuspObj"))
+            return;
+        if (!IsDataSet("InitialDoorOpen"))
+            SetData("InitialDoorOpen", open ? 1 : 0);
+        Property.Set(self, "SuspObj", "Is Suspicious", (open ? 1 : 0) != GetData("InitialDoorOpen"));
     }
 
     function OnTurnOn()
@@ -792,6 +844,12 @@ class SecurityDoor extends SqRootScript
 
 class RobotSlayScript extends SqRootScript
 {
+    function OnAIModeChange()
+    {
+        if (message().mode == eAIMode.kAIM_Dead && Property.Possessed(self, "HitPoints") && Property.Get(self, "HitPoints") > 0)
+            Damage.Slay(self, 0);
+    }
+
     function OnSlain()
     {
         Sound.HaltSpeech(self);
@@ -901,29 +959,61 @@ class ContainWaterProp extends SqRootScript
 
 class WorkerRobot extends SqRootScript
 {
+    function StopSearch()
+    {
+        if (IsDataSet("SearchTimer"))
+        {
+            KillTimer(GetData("SearchTimer"));
+            ClearData("SearchTimer");
+        }
+        if (Object.Exists("M-WorkBot-Searching") && Object.HasMetaProperty(self, "M-WorkBot-Searching"))
+            Object.RemoveMetaProperty(self, "M-WorkBot-Searching");
+    }
+
     function OnAlertness()
     {
-        local lvl = message().level;
-        if (lvl >= 1)
+        local level = message().level;
+        if (level == eAIScriptAlertLevel.kHighAlert)
         {
+            StopSearch();
             if (Object.Exists("M-WorkBot-CameraOut") && !Object.HasMetaProperty(self, "M-WorkBot-CameraOut"))
                 Object.AddMetaProperty(self, "M-WorkBot-CameraOut");
         }
-        else
+        else if (level == eAIScriptAlertLevel.kNoAlert)
         {
             if (Object.Exists("M-WorkBot-CameraOut") && Object.HasMetaProperty(self, "M-WorkBot-CameraOut"))
                 Object.RemoveMetaProperty(self, "M-WorkBot-CameraOut");
         }
+    }
 
-        if (lvl >= 2)
+    function OnDoSearch()
+    {
+        if (IsDataSet("SearchTimer"))
+            KillTimer(GetData("SearchTimer"));
+        if (Object.Exists("M-WorkBot-Searching") && !Object.HasMetaProperty(self, "M-WorkBot-Searching"))
+            Object.AddMetaProperty(self, "M-WorkBot-Searching");
+        SetData("SearchTimer", SetOneShotTimer("DoneSearching", 17.0));
+        AI.Signal(self, "TurnAround");
+    }
+
+    function OnDoneATurnAround()
+    {
+        if (Object.HasMetaProperty(self, "M-WorkBot-Searching"))
+            AI.Signal(self, "TurnAround");
+    }
+
+    function OnDoISearch_()
+    {
+        Reply(Object.HasMetaProperty(self, "M-WorkBot-Searching") ||
+            Object.HasMetaProperty(self, "M-WorkBot-CameraOut") ? 0 : 1);
+    }
+
+    function OnTimer()
+    {
+        if (message().name == "DoneSearching")
         {
-            if (Object.Exists("M-WorkBot-Searching") && !Object.HasMetaProperty(self, "M-WorkBot-Searching"))
-                Object.AddMetaProperty(self, "M-WorkBot-Searching");
-        }
-        else
-        {
-            if (Object.Exists("M-WorkBot-Searching") && Object.HasMetaProperty(self, "M-WorkBot-Searching"))
-                Object.RemoveMetaProperty(self, "M-WorkBot-Searching");
+            ClearData("SearchTimer");
+            StopSearch();
         }
     }
 }
@@ -944,22 +1034,45 @@ class NoticesPlayerBumps extends SqRootScript
     {
         local coll = 0;
         try { coll = message().collObj; } catch (e) {}
-        if (coll != 0 && Object.Exists(coll) && Object.InheritsFrom(coll, "Avatar"))
+        local player = T2FindPlayer();
+        local moderate = eAIScriptAlertLevel.kModerateAlert;
+        if (!player || coll != player || AI.GetAlertLevel(self) > moderate)
+            return;
+
+        if (IsDataSet("BumpTimer"))
+            KillTimer(GetData("BumpTimer"));
+        else
         {
-            AI.SetMinimumAlert(self, 2);
-            SetOneShotTimer("Uncap", 5.0);
+            local minimum = Property.Possessed(self, "AI_AlertCap")
+                ? Property.Get(self, "AI_AlertCap", "Min level")
+                : null;
+            SetData("BeforeBump", minimum == null ? eAIScriptAlertLevel.kNoAlert : minimum);
         }
+        AI.SetMinimumAlert(self, moderate);
+        SetData("BumpTimer", SetOneShotTimer("RestoreBumpAlert", 1.0));
     }
 
     function OnTimer()
     {
-        if (message().name == "Uncap")
-            AI.SetMinimumAlert(self, 0);
+        if (message().name != "RestoreBumpAlert" || !IsDataSet("BumpTimer"))
+            return;
+
+        if (Property.Possessed(self, "AI_AlertCap") &&
+            Property.Get(self, "AI_AlertCap", "Min level") == eAIScriptAlertLevel.kModerateAlert)
+            AI.SetMinimumAlert(self, GetData("BeforeBump"));
+        ClearData("BeforeBump");
+        ClearData("BumpTimer");
     }
 }
 
 class CleanUpAttack extends SqRootScript
 {
+    function OnAIModeChange()
+    {
+        if (message().mode == eAIMode.kAIM_Dead)
+            SendMessage(self, "AbortAttack");
+    }
+
     function OnSlain()
     {
         Sound.HaltSpeech(self);
@@ -998,154 +1111,321 @@ class TransformLock extends SqRootScript
 
 class NumberButton extends SqRootScript
 {
-    function ParseTrailingDigit()
-    {
-        if (!Property.Possessed(self, "OTxtRepr0"))
-            return 0;
-        local txt = Property.Get(self, "OTxtRepr0");
-        if (txt == null || txt.len() == 0)
-            return 0;
-        local last = txt[txt.len() - 1];
-        if (last >= '0' && last <= '9')
-            return last - '0';
-        return 0;
-    }
-
     function OnFrobWorldEnd()
     {
-        if (Locked.IsLocked(self))
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (!aborted)
+            EnterDigit();
+    }
+
+    function OnPhysCollision()
+    {
+        local other = 0;
+        local submod = 0;
+        try { other = message().collObj; submod = message().Submod; } catch (e) {}
+        if (submod == 4 && other && !Object.InheritsFrom(other, "Creature") &&
+            !Object.InheritsFrom(other, "Avatar"))
+            EnterDigit();
+    }
+
+    function EnterDigit()
+    {
+        if (!Property.Possessed(self, "TrapQVar") || Locked.IsLocked(self))
+            return;
+        local name = Property.Get(self, "TrapQVar");
+        local texture = Property.Possessed(self, "OTxtRepr0") ? Property.Get(self, "OTxtRepr0") : "";
+        if (typeof name != "string" || !name.len() || typeof texture != "string")
             return;
 
-        if (Property.Possessed(self, "TrapQVar"))
+        local digit = null;
+        foreach (character in texture)
         {
-            local qv = Property.Get(self, "TrapQVar");
-            if (qv != null && qv != "")
-            {
-                local digit = ParseTrailingDigit();
-                local cur = Quest.Get(qv);
-                if (cur == null)
-                    cur = 0;
-                local nextVal = (cur * 10 + digit) % 10000;
-                Quest.Set(qv, nextVal);
-            }
+            if (character == '/' || character == '\\')
+                digit = null;
+            else if (digit == null && character >= '0' && character <= '9')
+                digit = character - '0';
         }
+        if (digit != null)
+            Quest.Set(name, (Quest.Get(name) % 10000000) * 10 + digit);
     }
 }
 
 class Odometer extends SqRootScript
 {
-    function UpdateWheels(val)
+    function OnBeginScript()
     {
-        if (val == null || val < 0)
-            val = 0;
-        local d1 = (val / 1000) % 10;
-        local d2 = (val / 100) % 10;
-        local d3 = (val / 10) % 10;
-        local d4 = val % 10;
-        Property.Set(self, "JointPos", "Joint 1", d1.tofloat() * 36.0);
-        Property.Set(self, "JointPos", "Joint 2", d2.tofloat() * 36.0);
-        Property.Set(self, "JointPos", "Joint 3", d3.tofloat() * 36.0);
-        Property.Set(self, "JointPos", "Joint 4", d4.tofloat() * 36.0);
+        local name = Property.Possessed(self, "TrapQVar") ? Property.Get(self, "TrapQVar") : "";
+        if (typeof name == "string" && name.len())
+            Quest.SubscribeMsg(self, name);
     }
 
-    function CheckCodeRelay(val)
+    function OnEndScript()
     {
-        local matched = false;
-        foreach (l in Link.GetAll("ScriptParams", self))
-        {
-            local relay = LinkDest(l);
-            foreach (rl in Link.GetAll("ScriptParams", relay))
-            {
-                local trig = LinkDest(rl);
-                if (Property.Possessed(trig, "TrapQVar"))
-                {
-                    local spec = Property.Get(trig, "TrapQVar");
-                    local colon = spec.find(":");
-                    if (colon != null && colon >= 2 && spec[0] == '"')
-                    {
-                        try {
-                            local targetVal = spec.slice(1, colon).tointeger();
-                            if (targetVal == val)
-                                matched = true;
-                        } catch (e) {}
-                    }
-                }
-            }
-        }
-        T2BroadcastSchema(self, matched ? "digisuc" : "digiclk");
+        local name = Property.Possessed(self, "TrapQVar") ? Property.Get(self, "TrapQVar") : "";
+        if (typeof name == "string" && name.len())
+            Quest.UnsubscribeMsg(self, name);
     }
 
     function OnSim()
     {
-        if (!message().starting)
-            return;
-        if (Property.Possessed(self, "TrapQVar"))
-        {
-            local qv = Property.Get(self, "TrapQVar");
-            if (qv != null && qv != "")
-            {
-                Quest.SubscribeMsg(self, qv, eQuestDataType.kQuestDataMission);
-                UpdateWheels(Quest.Get(qv));
-            }
-        }
+        if (message().starting && !IsDataSet("Moving"))
+            Advance(false);
     }
 
     function OnQuestChange()
     {
-        local val = message().m_newValue;
-        UpdateWheels(val);
-        CheckCodeRelay(val);
+        if (!IsDataSet("Moving"))
+            Advance(false);
+    }
+
+    function OnTweqComplete()
+    {
+        local t = 0;
+        try { t = message().Type; } catch (e) {}
+        if (t == eTweqType.kTweqTypeJoints && IsDataSet("Moving"))
+        {
+            ClearData("Moving");
+            Advance(true);
+        }
+    }
+
+    function Advance(playClick)
+    {
+        if (!Property.Possessed(self, "JointPos") || !Property.Possessed(self, "CfgTweqJoints"))
+            return;
+        local name = Property.Get(self, "TrapQVar");
+        if (typeof name != "string" || !name.len())
+            return;
+
+        local display = Quest.Get(name) % 10000;
+        local digits = display;
+        local primary = 0;
+        local reverse = false;
+        for (local joint = 1; joint <= 4; ++joint)
+        {
+            local position = Property.Get(self, "JointPos", "Joint " + joint);
+            local target = (digits % 10) * 36;
+            digits /= 10;
+            local difference = (position.tointeger() + 360 - target) % 360;
+            if (difference > 180)
+                difference = 360 - difference;
+
+            local field = "    rate-low-high" + (joint > 1 ? joint.tostring() : "");
+            local limits = Property.Get(self, "CfgTweqJoints", field);
+            if (!primary && difference > 8)
+            {
+                primary = joint;
+                reverse = position > target;
+                Property.Set(self, "CfgTweqJoints", "Primary Joint", joint);
+                Property.Set(self, "CfgTweqJoints", field,
+                    vector(limits.x, reverse ? target : position, reverse ? position : target));
+            }
+            else
+                Property.Set(self, "CfgTweqJoints", field, vector(limits.x, position, position));
+        }
+
+        if (playClick)
+        {
+            local accepted = !primary && IsAcceptedCode(name, display);
+            local schema = Object.Named(accepted ? "digisuc" : "digiclk");
+            if (schema)
+                Sound.PlaySchemaAtObject(self, schema, self);
+        }
+        if (primary)
+        {
+            SetData("Moving", true);
+            T2TweqControl(self, eTweqType.kTweqTypeJoints,
+                reverse ? eTweqDo.kTweqDoReverse : eTweqDo.kTweqDoForward);
+        }
+    }
+
+    function IsAcceptedCode(name, display)
+    {
+        foreach (link in Link.GetAll("ScriptParams", self))
+        {
+            if (LinkTools.LinkGetData(link, "") != "CodeRelay")
+                continue;
+            foreach (route in Link.GetAll("ScriptParams", LinkDest(link)))
+            {
+                if (LinkTools.LinkGetData(route, "") != "CodeRelay")
+                    continue;
+                local target = LinkDest(route);
+                if (!Property.Possessed(target, "TrapQVar"))
+                    continue;
+                local spec = Property.Get(target, "TrapQVar");
+                if (typeof spec != "string" || spec.len() < 4)
+                    continue;
+                local colon = spec.find(":");
+                if (colon == null || colon < 2 || colon >= spec.len() - 1 || spec[0] != '"')
+                    continue;
+                if (spec.slice(colon + 1) != name)
+                    continue;
+                local val = T2ParseBase10Int(spec.slice(1, colon));
+                local mod = 1;
+                for (local i = 1; i < colon; ++i)
+                    mod *= 10;
+                if (mod == 10000 && val == display)
+                    return true;
+            }
+        }
+        return false;
+    }
+}
+
+class T2RotateLever extends SqRootScript
+{
+    function OnFrobWorldEnd()
+    {
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (!aborted && !Locked.IsLocked(self))
+            Move(!TargetIsOn());
+    }
+
+    function OnTurnOn() { Move(true); }
+    function OnTurnOff() { Move(false); }
+
+    function OnSynchUp()
+    {
+        local source = message().from;
+        local stateProperty = Property.Possessed(source, "StTweqJoints") ? "StTweqJoints" : "StTweqRot";
+        if (Property.Possessed(source, stateProperty))
+            Move((Property.Get(source, stateProperty, "AnimS") & 2) == 0);
+    }
+
+    function TargetIsOn()
+    {
+        if (IsDataSet("TargetOn"))
+            return GetData("TargetOn");
+        return Property.Possessed(self, "StTweqRot") && (Property.Get(self, "StTweqRot", "AnimS") & 2) != 0;
+    }
+
+    function Move(turnOn)
+    {
+        if (turnOn == TargetIsOn())
+            return;
+        SetData("TargetOn", turnOn);
+        T2TweqControl(self, eTweqType.kTweqTypeRotate,
+            turnOn ? eTweqDo.kTweqDoForward : eTweqDo.kTweqDoReverse);
+        Sound.PlayEnvSchema(self, turnOn ? "Event StateChange DirectionState Forward" :
+            "Event StateChange DirectionState Reverse", self, 0);
+        Link.BroadcastOnAllLinks(self, "SynchUp", "~FrobProxy");
+    }
+
+    function OnTweqComplete()
+    {
+        local t = 0;
+        try { t = message().Type; } catch (e) {}
+        if (t != eTweqType.kTweqTypeRotate || !IsDataSet("TargetOn"))
+            return;
+        local turnOn = TargetIsOn();
+        Link.BroadcastOnAllLinks(self, turnOn ? "TurnOn" : "TurnOff", "ControlDevice");
     }
 }
 
 class DoubleButton extends SqRootScript
 {
-    function SetSwitchState(turnOn, playSound)
-    {
-        if (turnOn)
-            SetData("BtnOn", 1);
-        else
-            ClearData("BtnOn");
-
-        if (Property.Possessed(self, "StTweqJoints"))
-        {
-            Property.Set(self, "StTweqJoints", "Joint1AnimS", turnOn ? 1 : 0);
-            Property.Set(self, "StTweqJoints", "Joint2AnimS", turnOn ? 0 : 1);
-        }
-        T2TweqControl(self, eTweqType.kTweqTypeJoints, eTweqDo.kTweqDoActivate);
-
-        if (playSound)
-        {
-            Sound.PlayEnvSchema(self, "Event StateChange", self, 0, eEnvSoundLoc.kEnvSoundAtObjLoc);
-            foreach (l in Link.GetAll("SoundDescription", self))
-                Sound.PlaySchema(self, LinkDest(l), self);
-        }
-        T2BroadcastControl(self, turnOn ? "TurnOn" : "TurnOff");
-    }
+    function OnBeginScript() { Physics.SubscribeMsg(self, ePhysScriptMsgType.kCollisionMsg); }
+    function OnEndScript() { Physics.UnsubscribeMsg(self, ePhysScriptMsgType.kCollisionMsg); }
 
     function OnFrobWorldEnd()
     {
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (!aborted)
+            Toggle();
+    }
+
+    function OnPhysCollision()
+    {
+        local other = 0;
+        local submod = 0;
+        try { other = message().collObj; submod = message().Submod; } catch (e) {}
+        if (submod == 4 && other && !Object.InheritsFrom(other, "Creature") &&
+            !Object.InheritsFrom(other, "Avatar"))
+            Toggle();
+    }
+
+    function OnTurnOn() { Move(true); }
+    function OnTurnOff() { Move(false); }
+    function OnGoForward() { Move(true); }
+    function OnGoBackward() { Move(false); }
+    function OnToggle() { Toggle(); }
+    function OnToggleNoSE() { Toggle(false); }
+    function OnTarget_() { Reply(IsForward()); }
+
+    function OnSynchUp()
+    {
+        local source = message().from;
+        local stateProperty = Property.Possessed(source, "StTweqJoints") ? "StTweqJoints" : "StTweqRot";
+        if (Property.Possessed(source, stateProperty))
+            Move((Property.Get(source, stateProperty, "AnimS") & 2) == 0, false);
+    }
+
+    function IsForward()
+    {
+        return Property.Possessed(self, "StTweqJoints") && (Property.Get(self, "StTweqJoints", "AnimS") & 2) == 0;
+    }
+
+    function Toggle(sideEffects = true)
+    {
+        Move(!IsForward(), sideEffects);
+    }
+
+    function Move(forward, sideEffects = true)
+    {
         if (Locked.IsLocked(self))
+        {
+            NotifyParameter("ErrorOutput", "TurnOn");
             return;
-        SetSwitchState(!IsDataSet("BtnOn"), true);
+        }
+        if (forward == IsForward())
+            return;
+
+        SetData("PendingOutput", forward ? 1 : 0);
+        T2TweqControl(self, eTweqType.kTweqTypeJoints,
+            forward ? eTweqDo.kTweqDoForward : eTweqDo.kTweqDoReverse);
+        SetJointDirection("Joint1AnimS", !forward);
+        SetJointDirection("Joint2AnimS", forward);
+        Sound.PlayEnvSchema(self, forward ? "Event StateChange DirectionState Forward" :
+            "Event StateChange DirectionState Reverse", self);
+        Link.BroadcastOnAllLinks(self, "SynchUp", "~FrobProxy");
+        if (sideEffects)
+            NotifyParameter("SideEffect", "ToggleNoSE");
     }
 
-    function OnTurnOn()
+    function SetJointDirection(field, forward)
     {
-        if (!IsDataSet("BtnOn"))
-            SetSwitchState(true, false);
+        if (!Property.Possessed(self, "StTweqJoints"))
+            return;
+        local flags = Property.Get(self, "StTweqJoints", field);
+        Property.Set(self, "StTweqJoints", field, (flags & ~2) | (forward ? 1 : 3));
     }
 
-    function OnTurnOff()
+    function NotifyParameter(label, event)
     {
-        if (IsDataSet("BtnOn"))
-            SetSwitchState(false, false);
+        foreach (link in Link.GetAll("ScriptParams", self))
+        {
+            if (LinkTools.LinkGetData(link, "") == label)
+                PostMessage(LinkDest(link), event);
+        }
     }
 
-    function OnMessage()
+    function OnTweqComplete()
     {
-        if (message().message == "Toggle")
-            SetSwitchState(!IsDataSet("BtnOn"), true);
+        local t = 0;
+        local dir = 0;
+        try { t = message().Type; dir = message().Dir; } catch (e) {}
+        if (t != eTweqType.kTweqTypeJoints || !IsDataSet("PendingOutput"))
+            return;
+
+        local forward = GetData("PendingOutput") != 0;
+        if (forward != (dir == eTweqDirection.kTweqDirForward))
+            return;
+
+        ClearData("PendingOutput");
+        T2BroadcastControl(self, forward ? "TurnOn" : "TurnOff");
     }
 }
 
@@ -1205,10 +1485,47 @@ class GasLight extends SqRootScript
 
 class ConveyorBelt extends SqRootScript
 {
+    function OnBeginScript() { Physics.SubscribeMsg(self, ePhysScriptMsgType.kContactMsg); }
+    function OnEndScript() { Physics.UnsubscribeMsg(self, ePhysScriptMsgType.kContactMsg); }
+
     function OnSim()
     {
         if (message().starting && Property.Possessed(self, "ConveyorVel") && !IsDataSet("OrigVel"))
             SetData("OrigVel", Property.Get(self, "ConveyorVel"));
+    }
+
+    function OnPhysContactCreate()
+    {
+        local item = 0;
+        try { item = message().contactObj; } catch (e) {}
+        if (item <= 0 || !Physics.HasPhysics(item) || !Property.Possessed(self, "ConveyorVel"))
+            return;
+
+        local speed = Property.Get(self, "ConveyorVel");
+        if (speed.x == 0 && speed.y == 0 && speed.z == 0)
+            return;
+
+        local yaw = Object.Facing(self).z * 0.0174532925199433;
+        local sine = sin(yaw);
+        local cosine = cos(yaw);
+        local velocity = vector(speed.x * cosine - speed.y * sine,
+                                speed.x * sine + speed.y * cosine, speed.z);
+        if (item == T2FindPlayer())
+            Property.SetSimple(item, "ConveyorVel", velocity);
+        else
+            Physics.ControlVelocity(item, velocity);
+    }
+
+    function OnPhysContactDestroy()
+    {
+        local item = 0;
+        try { item = message().contactObj; } catch (e) {}
+        if (item <= 0 || !Object.Exists(item))
+            return;
+        if (item == T2FindPlayer())
+            Property.Remove(item, "ConveyorVel");
+        else if (Physics.HasPhysics(item))
+            Physics.StopControlVelocity(item);
     }
 
     function OnTurnOn()
@@ -1234,13 +1551,23 @@ class ConveyorBelt extends SqRootScript
 
 class SubDoorJoints extends SqRootScript
 {
-    function OnDoorOpening() { T2TweqControl(self, eTweqType.kTweqTypeJoints, eTweqDo.kTweqDoForward); }
-    function OnDoorClosing() { T2TweqControl(self, eTweqType.kTweqTypeJoints, eTweqDo.kTweqDoReverse); }
+    function OnDoorOpening() { MoveJoints(eTweqDo.kTweqDoReverse); }
+    function OnDoorClose() { MoveJoints(eTweqDo.kTweqDoForward); }
+
+    function MoveJoints(direction)
+    {
+        if (Property.Possessed(self, "CfgTweqJoints"))
+            T2TweqControl(self, eTweqType.kTweqTypeJoints, direction);
+    }
 }
 
 class SlayFind extends SqRootScript
 {
-    function OnSlain() { T2BroadcastControl(self, "TurnOn"); }
+    function OnSlain()
+    {
+        if (Property.Possessed(self, "DarkStat") && (Property.Get(self, "DarkStat") & 4) != 0)
+            DarkGame.FoundObject(self);
+    }
 }
 
 class FrobFind extends SqRootScript
@@ -1248,26 +1575,12 @@ class FrobFind extends SqRootScript
     function OnFrobWorldEnd() { T2BroadcastControl(self, "TurnOn"); }
 }
 
-class TrapFindSecret extends SqRootScript
+class TrapFindSecret extends T2StdTrap
 {
-    function OnTurnOn()
+    function Trigger(isOn)
     {
-        if (IsDataSet("SecretFound"))
-            return;
-        SetData("SecretFound", 1);
-
-        local cur = Quest.Get("SecretsFound");
-        if (cur == null) cur = 0;
-        Quest.Set("SecretsFound", cur + 1);
-
-        local drs = Quest.Get("DrSSecrets");
-        if (drs == null) drs = 0;
-        Quest.Set("DrSSecrets", drs + 1);
-
-        DarkGame.FoundObject(self);
-        local player = T2FindPlayer();
-        if (player != 0 && Object.Exists(player))
-            PostMessage(player, "FoundSecret");
+        if (isOn && Property.Possessed(self, "DarkStat") && (Property.Get(self, "DarkStat") & 4) != 0)
+            DarkGame.FoundObject(self);
     }
 }
 
@@ -1297,104 +1610,83 @@ class SecretSounds extends SqRootScript
     }
 }
 
-class TrapRevert extends SqRootScript
+class TrapRevert extends T2StdTrap
 {
-    function OnTurnOn()
+    function Trigger(isOn)
     {
-        local eff = T2EvalTrapState(this, true);
-        if (eff == null)
-            return;
-        T2BroadcastControl(self, eff ? "TurnOn" : "TurnOff");
-        local dur = T2GetTimingSec(self, 5.0);
-        SetOneShotTimer("RevertTimer", dur, eff);
-    }
-
-    function OnTurnOff()
-    {
-        local eff = T2EvalTrapState(this, false);
-        if (eff == null)
-            return;
-        T2BroadcastControl(self, eff ? "TurnOn" : "TurnOff");
+        if (IsDataSet("RevertTimer"))
+        {
+            KillTimer(GetData("RevertTimer"));
+            ClearData("RevertTimer");
+        }
+        local timing = Property.Possessed(self, "ScriptTiming") ? Property.Get(self, "ScriptTiming") : 0;
+        if (timing > 0)
+            SetData("RevertTimer", SetOneShotTimer("RevertTimer", timing.tofloat() / 1000.0, isOn ? 0 : 1));
+        T2BroadcastControl(self, isOn ? "TurnOn" : "TurnOff");
     }
 
     function OnTimer()
     {
         if (message().name == "RevertTimer")
         {
-            local wasOn = true;
-            try { wasOn = message().data; } catch (e) {}
-            T2BroadcastControl(self, wasOn ? "TurnOff" : "TurnOn");
+            ClearData("RevertTimer");
+            local data = 0;
+            try { data = message().data; } catch (e) {}
+            T2BroadcastControl(self, data == 1 ? "TurnOn" : "TurnOff");
+        }
+        else
+        {
+            base.OnTimer();
         }
     }
 }
 
 class TrapNonFinalComplete extends SqRootScript
 {
-    function CheckGoals()
+    function OnBeginScript()
     {
-        if (IsDataSet("HaveFired"))
-            return;
-
-        local diff = T2GetDifficulty();
-        local anyGoal = false;
-        for (local i = 0; i < 16; i++)
+        for (local goal = 0; goal <= 20; ++goal)
         {
-            local st = Quest.Get("GOAL_STATE_" + i);
-            if (st == null)
-                continue;
-            local vis = Quest.Get("GOAL_VISIBLE_" + i);
-            if (vis == 0)
-                continue;
-            local fin = Quest.Get("GOAL_FINAL_" + i);
-            if (fin == 1)
-                continue;
-            local opt = Quest.Get("GOAL_OPTIONAL_" + i);
-            if (opt == 1)
-                continue;
-            local minD = Quest.Get("GOAL_MIN_DIFF_" + i);
-            if (minD != null && diff < minD)
-                continue;
-            local maxD = Quest.Get("GOAL_MAX_DIFF_" + i);
-            if (maxD != null && diff > maxD)
-                continue;
-
-            anyGoal = true;
-            local rev = Quest.Get("GOAL_REVERSE_" + i);
-            if (rev == 1)
-            {
-                if (st == 3)
-                    return;
-            }
-            else if (st != 1)
-            {
-                return;
-            }
-        }
-        if (anyGoal)
-        {
-            SetData("HaveFired", 1);
-            T2BroadcastControl(self, "TurnOn");
+            Quest.SubscribeMsg(self, "goal_state_" + goal);
+            Quest.SubscribeMsg(self, "goal_visible_" + goal);
         }
     }
 
-    function OnSim()
+    function OnEndScript()
     {
-        if (!message().starting)
-            return;
-        for (local i = 0; i < 16; i++)
+        for (local goal = 0; goal <= 20; ++goal)
         {
-            if (Quest.Get("GOAL_STATE_" + i) != null)
-                Quest.SubscribeMsg(self, "GOAL_STATE_" + i, eQuestDataType.kQuestDataMission);
+            Quest.UnsubscribeMsg(self, "goal_state_" + goal);
+            Quest.UnsubscribeMsg(self, "goal_visible_" + goal);
         }
-        SetOneShotTimer("InitGoalChk", 0.5);
     }
 
-    function OnQuestChange() { CheckGoals(); }
-
-    function OnTimer()
+    function OnQuestChange()
     {
-        if (message().name == "InitGoalChk")
-            CheckGoals();
+        local ready = OnlyFinalGoalsRemain();
+        if (ready == IsDataSet("Ready"))
+            return;
+
+        if (ready)
+            SetData("Ready", true);
+        else
+            ClearData("Ready");
+        T2BroadcastControl(self, ready ? "TurnOn" : "TurnOff");
+    }
+
+    function OnlyFinalGoalsRemain()
+    {
+        for (local goal = 0; goal <= 20; ++goal)
+        {
+            if (!Quest.Get("goal_visible_" + goal) || Quest.Get("goal_final_" + goal))
+                continue;
+
+            local state = Quest.Get("goal_state_" + goal);
+            local satisfied = Quest.Get("goal_reverse_" + goal) ? 0 : 1;
+            if (state != 2 && state != satisfied)
+                return false;
+        }
+        return true;
     }
 }
 
@@ -1410,93 +1702,109 @@ class TrigOBBPlayer extends SqRootScript
         Physics.UnsubscribeMsg(self, ePhysScriptMsgType.kEnterExitMsg);
     }
 
-    function HandleEnterExit(isEnter)
+    function OnPhysEnter()
     {
-        local obj = 0;
-        try { obj = message().transObj; } catch (e) {}
-        if (obj == 0 || !Object.Exists(obj) || !Object.InheritsFrom(obj, "Avatar"))
+        local actor = 0;
+        try { actor = message().transObj; } catch (e) {}
+        if (!actor || !Object.Exists(actor) || !Object.InheritsFrom(actor, "Avatar") ||
+            Link.AnyExist("Population", self, actor))
             return;
-        local eff = T2EvalTrapState(this, isEnter);
-        if (eff == null)
-            return;
-        T2BroadcastControl(self, eff ? "TurnOn" : "TurnOff");
+
+        local occupied = Link.AnyExist("Population", self);
+        Link.Create("Population", self, actor);
+        if (!occupied)
+            Activate(true, actor);
     }
 
-    function OnPhysEnter() { HandleEnterExit(true); }
-    function OnPhysExit() { HandleEnterExit(false); }
+    function OnPhysExit()
+    {
+        local actor = 0;
+        try { actor = message().transObj; } catch (e) {}
+        if (!actor)
+            return;
+        local occupant = Link.GetOne("Population", self, actor);
+        if (!occupant)
+            return;
+
+        Link.Destroy(occupant);
+        if (!Link.AnyExist("Population", self))
+            Activate(false, actor);
+    }
+
+    function Activate(entering, actor)
+    {
+        local eff = T2EvalTrapState(this, entering);
+        if (eff == null)
+            return;
+        local event = eff ? "TurnOn" : "TurnOff";
+        Sound.PlayEnvSchema(self, eff ? "Event Activate" : "Event Deactivate", self, actor);
+
+        foreach (link in Link.GetAll("ControlDevice", self))
+        {
+            local target = LinkDest(link);
+            if (eff && Object.InheritsFrom(target, "TeleportTrap") && Locked.IsLocked(target))
+                continue;
+            PostMessage(target, event);
+        }
+    }
+}
+
+function T2MatchesLinkedRoom(host, room)
+{
+    if (!room)
+        return false;
+    foreach (link in Link.GetAll("Route", host))
+    {
+        local target = LinkDest(link);
+        if (room == target || Object.InheritsFrom(room, target))
+            return true;
+    }
+    return false;
 }
 
 class TrigRoomObject extends SqRootScript
 {
-    function IsTargetRoom(roomObj)
-    {
-        foreach (l in Link.GetAll("Route", self))
-        {
-            if (LinkDest(l) == roomObj)
-                return true;
-        }
-        return false;
-    }
-
-    function CheckTransit(toRoom, fromRoom)
-    {
-        if (IsTargetRoom(toRoom))
-        {
-            local eff = T2EvalTrapState(this, true);
-            if (eff != null)
-                T2BroadcastControl(self, eff ? "TurnOn" : "TurnOff");
-        }
-        else if (IsTargetRoom(fromRoom))
-        {
-            local eff = T2EvalTrapState(this, false);
-            if (eff != null)
-                T2BroadcastControl(self, eff ? "TurnOn" : "TurnOff");
-        }
-    }
-
     function OnObjRoomTransit()
     {
-        CheckTransit(message().ToObjId, message().FromObjId);
+        local entered = T2MatchesLinkedRoom(self, message().ToObjId);
+        if (entered != T2MatchesLinkedRoom(self, message().FromObjId))
+        {
+            local eff = T2EvalTrapState(this, entered);
+            if (eff != null)
+                T2BroadcastControl(self, eff ? "TurnOn" : "TurnOff");
+        }
     }
 }
 
 class TrigRoomDeposit extends TrigRoomObject
 {
-    function TryCompleteDeposit()
-    {
-        local player = T2FindPlayer();
-        if (player != 0 && Container.IsHeld(player, self))
-        {
-            SetOneShotTimer("DepositDelay", 0.4);
-            return;
-        }
-        local eff = T2EvalTrapState(this, true);
-        if (eff != null)
-            T2BroadcastControl(self, eff ? "TurnOn" : "TurnOff");
-    }
-
     function OnObjRoomTransit()
     {
-        local toR = message().ToObjId;
-        local fromR = message().FromObjId;
-        if (IsTargetRoom(toR))
-        {
-            SetData("InRoom", 1);
-            TryCompleteDeposit();
-        }
-        else if (IsTargetRoom(fromR))
-        {
-            ClearData("InRoom");
-            local eff = T2EvalTrapState(this, false);
-            if (eff != null)
-                T2BroadcastControl(self, eff ? "TurnOn" : "TurnOff");
-        }
+        local targetRoom = T2MatchesLinkedRoom(self, message().ToObjId);
+        SetData("InTargetRoom", targetRoom);
+        SetDeposited(targetRoom && !Link.AnyExist("~Contains", self));
     }
 
-    function OnTimer()
+    function OnContained()
     {
-        if (message().name == "DepositDelay" && IsDataSet("InRoom"))
-            TryCompleteDeposit();
+        if (message().event == eContainsEvent.kContainAdd)
+            SetDeposited(false);
+        else if (message().event == eContainsEvent.kContainRemove && IsDataSet("InTargetRoom"))
+            SetDeposited(GetData("InTargetRoom"));
+    }
+
+    function SetDeposited(deposited)
+    {
+        if (deposited == IsDataSet("Deposited"))
+            return;
+        if (deposited)
+            SetData("Deposited", true);
+        else
+            ClearData("Deposited");
+
+        local eff = T2EvalTrapState(this, deposited);
+        if (eff != null)
+            T2BroadcastControl(self, eff ? "TurnOn" : "TurnOff");
     }
 }
 
@@ -1540,21 +1848,12 @@ class TrapTexture extends SqRootScript
 
 class WaxDoll extends SqRootScript
 {
+    function OnHeardIt() { Property.SetSimple(self, "GameName", "Name_WaxBankKey"); }
+
     function OnContained()
     {
         if (message().container == Object.Named("Player"))
-        {
-            if (message().event != 3)
-                PostMessage(message().container, "gotthewax");
-            else
-                PostMessage(message().container, "lostthewax");
-        }
-    }
-
-    function OnMessage()
-    {
-        if (message().message.tolower() == "heardit")
-            Property.SetSimple(self, "GameName", "Name_WaxBankKey");
+            PostMessage("StartingPoint", "T2EavesWaxChanged");
     }
 }
 
@@ -1562,14 +1861,10 @@ class KillWax extends SqRootScript
 {
     function OnContained()
     {
-        if (Property.Possessed(self, "StTweqDelete"))
-        {
-            local flags = Property.Get(self, "StTweqDelete", "AnimS").tointeger();
-            if (message().event != 3)
-                Property.Set(self, "StTweqDelete", "AnimS", flags & ~1);
-            else
-                Property.Set(self, "StTweqDelete", "AnimS", flags | 1);
-        }
+        if (message().event != eContainsEvent.kContainAdd && message().event != eContainsEvent.kContainRemove)
+            return;
+        T2TweqControl(self, eTweqType.kTweqTypeDelete,
+            message().event == eContainsEvent.kContainAdd ? eTweqDo.kTweqDoHalt : eTweqDo.kTweqDoActivate);
     }
 }
 
@@ -1597,68 +1892,74 @@ class PhysARContact extends SqRootScript
 
     function OnPhysContactCreate()
     {
-        local obj = 0;
-        try { obj = message().contactObj; } catch (e) {}
-        if (obj != 0 && Object.Exists(obj))
-        {
-            local fire = Object.Named("FireStim");
-            if (fire != 0)
-                ActReact.Stimulate(obj, fire, 2.0, self);
-        }
+        local target = 0;
+        try { target = message().contactObj; } catch (e) {}
+        if (target > 0)
+            ActReact.BeginContact(self, target);
+    }
+
+    function OnPhysContactDestroy()
+    {
+        local target = 0;
+        try { target = message().contactObj; } catch (e) {}
+        if (target > 0)
+            ActReact.EndContact(self, target);
     }
 }
 
 class Clock extends SqRootScript
 {
-    function GetMinutes()
-    {
-        local baseMins = IsDataSet("BaseSetting") ? GetData("BaseSetting").tofloat() : 0.0;
-        local baseTime = IsDataSet("BaseTime") ? GetData("BaseTime").tofloat() : 0.0;
-        local elapsedMins = (Engine.SimTime().tofloat() - baseTime) / 60000.0;
-        return baseMins + elapsedMins;
-    }
-
-    function UpdateHands()
-    {
-        if (!Property.Possessed(self, "JointPos"))
-            return;
-        local mins = GetMinutes();
-        Property.Set(self, "JointPos", "Joint 1", (mins * 0.5) % 360.0);
-        Property.Set(self, "JointPos", "Joint 2", (mins * 6.0) % 360.0);
-    }
-
     function OnSim()
     {
-        if (!message().starting)
-            return;
-        if (!IsDataSet("BaseSetting"))
+        if (message().starting)
         {
-            local initMins = 0;
-            if (Property.Possessed(self, "ScriptTiming"))
-                initMins = Property.Get(self, "ScriptTiming");
-            SetData("BaseSetting", initMins);
+            local mins = Property.Possessed(self, "ScriptTiming") ? Property.Get(self, "ScriptTiming") : 0;
+            UpdateHands(mins);
+            StartClock();
         }
-        if (!IsDataSet("BaseTime"))
-            SetData("BaseTime", Engine.SimTime());
-
-        UpdateHands();
-        SetOneShotTimer("Tock", 60.0);
-    }
-
-    function OnTimer()
-    {
-        if (message().name != "Tock")
-            return;
-        UpdateHands();
-        SetOneShotTimer("Tock", 60.0);
     }
 
     function OnFrobWorldEnd()
     {
-        UpdateHands();
-        local frobber = 0;
-        try { frobber = message().Frobber; } catch (e) {}
-        Sound.PlayEnvSchema(self, "Event Activate", self, frobber, eEnvSoundLoc.kEnvSoundAtObjLoc);
+        local mins = Property.Possessed(self, "ScriptTiming") ? Property.Get(self, "ScriptTiming") : 0;
+        SetTime((mins / 60 + 1) * 60);
+    }
+
+    function OnTimer()
+    {
+        if (message().name != "ClockMinute")
+            return;
+        ClearData("ClockTimer");
+        local mins = Property.Possessed(self, "ScriptTiming") ? Property.Get(self, "ScriptTiming") : 0;
+        SetTime(mins + 1);
+        StartClock();
+    }
+
+    function StartClock()
+    {
+        if (!IsDataSet("ClockTimer"))
+            SetData("ClockTimer", SetOneShotTimer("ClockMinute", 60.0));
+    }
+
+    function SetTime(setting)
+    {
+        local minutes = setting % 720;
+        Property.SetSimple(self, "ScriptTiming", minutes);
+        UpdateHands(minutes);
+        if (IsDataSet("ClockTimer"))
+        {
+            KillTimer(GetData("ClockTimer"));
+            ClearData("ClockTimer");
+        }
+        StartClock();
+    }
+
+    function UpdateHands(minutes)
+    {
+        if (!Property.Possessed(self, "JointPos"))
+            Property.Add(self, "JointPos");
+        Property.Set(self, "JointPos", "Joint 4", minutes / 2.0);
+        Property.Set(self, "JointPos", "Joint 5", (minutes % 60) * 6.0);
     }
 }
 
@@ -1767,8 +2068,25 @@ class VisitDecal extends SqRootScript
 {
     function OnTurnOn()
     {
-        if (Property.Possessed(self, "RenderAlpha"))
-            Property.SetSimple(self, "RenderAlpha", 1.0);
+        foreach (link in Link.GetAll("ScriptParams", self, self))
+        {
+            local location = LinkTools.LinkGetData(link, "");
+            if (typeof location != "string")
+                continue;
+            local divider = location.find(":");
+            if (divider == null || divider == 0 || divider == location.len() - 1)
+                continue;
+
+            local valid = true;
+            foreach (index, character in location)
+            {
+                if (index != divider && (character < '0' || character > '9'))
+                    valid = false;
+            }
+            if (valid)
+                DarkGame.SetAutomapLocationVisited(location.slice(0, divider).tointeger(),
+                    location.slice(divider + 1).tointeger());
+        }
     }
 }
 
@@ -1778,10 +2096,10 @@ class VisitDecal extends SqRootScript
 
 class InstantiateSuspicious extends SqRootScript
 {
-    function OnSim()
+    function OnBeginScript()
     {
-        if (message().starting && Property.Possessed(self, "SuspObj"))
-            Property.Set(self, "SuspObj", "Is Suspicious", true);
+        if (Property.Possessed(self, "SuspObj") && !Property.PossessedSimple(self, "SuspObj"))
+            Property.CopyFrom(self, "SuspObj", Object.Archetype(self));
     }
 }
 
@@ -1861,6 +2179,7 @@ class Phantom extends SqRootScript
         }
         else if (msg == "PhantomEnd")
         {
+            Sound.HaltSchema(self);
             CancelFadeTimer();
             SetData("Timer", SetOneShotTimer("Out", 0.0));
         }
@@ -2060,10 +2379,8 @@ class LastMissionLoot extends SqRootScript
 
 class T2StdTrap extends SqRootScript
 {
-    function HandleTrapMsg(isOn)
+    function ApplyTrapInput(isOn)
     {
-        if (message().from == self)
-            return;
         if (Locked.IsLocked(self))
             return;
 
@@ -2080,8 +2397,23 @@ class T2StdTrap extends SqRootScript
             Property.SetSimple(self, "Locked", true);
     }
 
+    function HandleTrapMsg(isOn)
+    {
+        if (message().from == self)
+            return;
+        ApplyTrapInput(isOn);
+    }
+
     function OnTurnOn() { HandleTrapMsg(true); }
     function OnTurnOff() { HandleTrapMsg(false); }
+
+    function OnTimer()
+    {
+        local nm = message().name;
+        if (nm == "TurnOn" || nm == "TurnOff")
+            ApplyTrapInput(nm == "TurnOn");
+    }
+
     function Trigger(isOn) {}
 }
 
@@ -2167,6 +2499,24 @@ class T2TrapTeleporter extends T2StdTrap
     }
 }
 
+T2_QVAR_OPS <- {
+    ['='] = function(cur, arg, rev) { return rev ? 0 : arg; },
+    ['!'] = function(cur, arg, rev) { return rev ? (cur & (~arg)) : (cur | arg); },
+    ['|'] = function(cur, arg, rev) { return rev ? (cur & (~arg)) : (cur | arg); },
+    ['+'] = function(cur, arg, rev) { return rev ? (cur - arg) : (cur + arg); },
+    ['-'] = function(cur, arg, rev) { return rev ? (cur + arg) : (cur - arg); },
+    ['*'] = function(cur, arg, rev) { return rev ? (arg != 0 ? cur / arg : cur) : (cur * arg); },
+    ['/'] = function(cur, arg, rev) { return rev ? (cur * arg) : (arg != 0 ? cur / arg : cur); },
+    ['%'] = function(cur, arg, rev) { return (!rev && arg != 0) ? (cur % arg) : cur; },
+    ['"'] = function(cur, arg, rev) { return rev ? (cur / 10) : ((cur * 10 + (arg % 10)) % 100000000); },
+    ['{'] = function(cur, arg, rev) { return rev ? (cur >> arg) : (cur << arg); },
+    ['}'] = function(cur, arg, rev) { return rev ? (cur << arg) : (cur >> arg); },
+    ['d'] = function(cur, arg, rev) {
+        local r = (arg > 0) ? Data.RandInt(1, arg) : 1;
+        return rev ? (cur - r) : (cur + r);
+    },
+};
+
 class T2TrapSetQVar extends T2StdTrap
 {
     function Trigger(isOn)
@@ -2188,33 +2538,7 @@ class T2TrapSetQVar extends T2StdTrap
 
         local cur = Quest.Get(qvar);
         local rev = !isOn;
-        local val = cur;
-
-        if (op == '=')
-            val = rev ? 0 : arg;
-        else if (op == '!' || op == '|')
-            val = rev ? (cur & (~arg)) : (cur | arg);
-        else if (op == '+')
-            val = rev ? (cur - arg) : (cur + arg);
-        else if (op == '-')
-            val = rev ? (cur + arg) : (cur - arg);
-        else if (op == '*')
-            val = rev ? (arg != 0 ? cur / arg : cur) : (cur * arg);
-        else if (op == '/')
-            val = rev ? (cur * arg) : (arg != 0 ? cur / arg : cur);
-        else if (op == '%')
-            val = (!rev && arg != 0) ? (cur % arg) : cur;
-        else if (op == '"')
-            val = rev ? (cur / 10) : ((cur * 10 + (arg % 10)) % 100000000);
-        else if (op == '{')
-            val = rev ? (cur >> arg) : (cur << arg);
-        else if (op == '}')
-            val = rev ? (cur << arg) : (cur >> arg);
-        else if (op == 'd')
-        {
-            local r = (arg > 0) ? Data.RandInt(1, arg) : 1;
-            val = rev ? (cur - r) : (cur + r);
-        }
+        local val = (op in T2_QVAR_OPS) ? T2_QVAR_OPS[op](cur, arg, rev) : cur;
 
         Quest.Set(qvar, val, 0);
     }
@@ -2308,7 +2632,8 @@ class T2TrigQVar extends SqRootScript
             return null;
 
         local op = expr[0];
-        local rhs = T2ParseBase10Int(expr.slice(1, colon));
+        local rawArg = expr.slice(1, colon);
+        local rhs = T2ParseBase10Int(rawArg);
         local qvar = strip(expr.slice(colon + 1));
         if (qvar == "")
             return null;
@@ -2321,9 +2646,19 @@ class T2TrigQVar extends SqRootScript
         else if (op == '<') cond = (lhs < rhs);
         else if (op == '"')
         {
-            local sL = lhs.tostring();
-            local sR = rhs.tostring();
-            cond = (sL.find(sR) != null);
+            local modulus = 1;
+            local digitsOnly = rawArg.len() > 0;
+            for (local i = 0; i < rawArg.len(); ++i)
+            {
+                if (rawArg[i] < '0' || rawArg[i] > '9')
+                {
+                    digitsOnly = false;
+                    break;
+                }
+                modulus *= 10;
+            }
+            if (digitsOnly)
+                cond = ((lhs % modulus) == rhs);
         }
         return [qvar, cond];
     }
@@ -2344,6 +2679,20 @@ class T2TrigQVar extends SqRootScript
             Property.SetSimple(self, "Locked", true);
     }
 
+    function OnBeginScript()
+    {
+        local res = ParseAndEval();
+        if (res != null)
+            Quest.SubscribeMsg(self, res[0], 2);
+    }
+
+    function OnEndScript()
+    {
+        local res = ParseAndEval();
+        if (res != null)
+            Quest.UnsubscribeMsg(self, res[0]);
+    }
+
     function OnSim()
     {
         if (!message().starting)
@@ -2351,7 +2700,6 @@ class T2TrigQVar extends SqRootScript
         local res = ParseAndEval();
         if (res == null)
             return;
-        Quest.SubscribeMsg(self, res[0], 2);
         SetData("TrigPrev", res[1] ? 1 : 0);
         if (res[1])
             FireIfNeeded(true);

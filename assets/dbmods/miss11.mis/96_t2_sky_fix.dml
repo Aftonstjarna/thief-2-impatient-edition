@@ -1,0 +1,37 @@
+DML1
+
+FINGERPRINT
+{
+	QVAR T2origmis == 1
+	NAME 356 "groundout"
+	NAME 1066 "infiltrate"
+}
+
+// Life of the Party - prevent fog from washing out the night sky.
+TagBlock "SKYOBJVAR"
+{
+	"Enable Fog" TRUE
+}
+
+TagBlock "STAROBJVAR"
+{
+	"Enable Fog" TRUE
+}
+
+TagBlock "CLOUDOBJVAR"
+{
+	"Enable Fog" TRUE
+}
+
+TagBlock "FOGZONEVAR"
+{
+	"global dist" 2000.0
+	"zone 1 dist" 2000.0
+	"zone 2 dist" 2000.0
+	"zone 3 dist" 2000.0
+	"zone 4 dist" 2000.0
+	"zone 5 dist" 2000.0
+	"zone 6 dist" 2000.0
+	"zone 7 dist" 2000.0
+	"zone 8 dist" 2000.0
+}

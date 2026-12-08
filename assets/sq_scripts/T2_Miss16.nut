@@ -129,58 +129,84 @@ class BotStationBot extends SqRootScript
 
 class LoudspeakerRelay extends SqRootScript
 {
-    function ClassifySchema(schemaObj)
+    function IsIntroName(name)
+    {
+        return name.len() == 8 && name.slice(0, 7).tolower() == "kar1601";
+    }
+
+    function IsAttackSchema(schema)
     {
         local atk = Object.Named("KarrasAttack");
-        if (atk != 0 && Link.AnyExist("ScriptParams", atk, schemaObj))
-            return "Attack";
-        local ram = Object.Named("KarrasRamble");
-        if (ram != 0 && Link.AnyExist("ScriptParams", ram, schemaObj))
-            return "Ramble";
-        local intr = Object.Named("KarrasIntro");
-        if (intr != 0 && Link.AnyExist("ScriptParams", intr, schemaObj))
-            return "Intro";
-        return "Other";
+        return atk != 0 && Link.AnyExist("ScriptParams", atk, schema);
+    }
+
+    function PlayIntro(schema)
+    {
+        local player = Object.Named("Player");
+        if (!player)
+            return 0;
+        local listener = Object.Position(player);
+        local speakers = [];
+        foreach (lnk in Link.GetAll("ControlDevice", self))
+        {
+            local speaker = LinkDest(lnk);
+            if (speaker != 0 && Object.Exists(speaker))
+                speakers.append({ id = speaker, distance = (Object.Position(speaker) - listener).Length() });
+        }
+        local name = Object.GetName(schema);
+        speakers.sort(@(a, b) a.distance <=> b.distance);
+        foreach (speaker in speakers)
+        {
+            if (Sound.PlaySchemaAtObject(self, name, speaker.id))
+                return 1;
+        }
+        return 0;
+    }
+
+    function PlayBroadcast(schema)
+    {
+        local count = 0;
+        foreach (lnk in Link.GetAll("ControlDevice", self))
+        {
+            local dst = LinkDest(lnk);
+            if (dst != 0 && Object.Exists(dst) && Sound.PlaySchemaAtObject(self, schema, dst))
+                count++;
+        }
+        return count;
     }
 
     function StartSchema(schemaObj)
     {
         if (schemaObj == 0 || !Object.Exists(schemaObj))
             return;
-        local reqType = ClassifySchema(schemaObj);
-        local curType = IsDataSet("CurrentSchema") ? GetData("CurrentSchema").tostring() : "None";
-        if (curType != "None")
+
+        local attack = IsAttackSchema(schemaObj);
+        if (IsDataSet("CurrentSchema"))
         {
-            if (reqType == "Attack" && curType != "Attack")
-            {
-                foreach (lnk in Link.GetAll("ControlDevice", self))
-                    Sound.HaltSchema(LinkDest(lnk), "", 0);
-            }
-            else
-            {
+            local previous = GetData("CurrentSchema");
+            if (attack || IsAttackSchema(previous))
                 return;
+            ClearData("CurrentSchema");
+            ClearData("SchemaCount");
+            local oldName = Object.GetName(previous);
+            foreach (lnk in Link.GetAll("ControlDevice", self))
+            {
+                local dst = LinkDest(lnk);
+                if (dst != 0 && Object.Exists(dst))
+                    Sound.HaltSchema(dst, oldName, self);
             }
         }
 
-        SetData("CurrentSchema", reqType);
-        local count = 0;
-        foreach (lnk in Link.GetAll("ControlDevice", self))
-        {
-            local dst = LinkDest(lnk);
-            if (dst != 0 && Object.Exists(dst) && Sound.PlaySchema(self, schemaObj, dst, 0))
-                count++;
-        }
-        SetData("SchemaCount", count);
-        if (count == 0)
-            SetData("CurrentSchema", "None");
-    }
+        local name = Object.GetName(schemaObj);
+        local intro = IsIntroName(name);
+        if (intro || Object.InheritsFrom(schemaObj, "KARRAS_SCRIPTED"))
+            T2BufferSpeechSchema(schemaObj, "KARRAS_SCRIPTED");
 
-    function OnSim()
-    {
-        if (message().starting)
+        local count = intro ? PlayIntro(schemaObj) : PlayBroadcast(schemaObj);
+        if (count > 0)
         {
-            SetData("CurrentSchema", "None");
-            SetData("SchemaCount", 0);
+            SetData("CurrentSchema", schemaObj);
+            SetData("SchemaCount", count);
         }
     }
 
@@ -192,17 +218,24 @@ class LoudspeakerRelay extends SqRootScript
 
     function OnSchemaDone()
     {
-        local count = (IsDataSet("SchemaCount") ? GetData("SchemaCount").tointeger() : 0) - 1;
-        if (count < 0)
-            count = 0;
-        SetData("SchemaCount", count);
-        if (count == 0)
+        if (!IsDataSet("CurrentSchema"))
+            return;
+        local schema = GetData("CurrentSchema");
+        if (message().name.tolower() != Object.GetName(schema).tolower())
+            return;
+
+        local remaining = (IsDataSet("SchemaCount") ? GetData("SchemaCount").tointeger() : 1) - 1;
+        if (remaining > 0)
         {
-            SetData("CurrentSchema", "None");
-            local doneSchema = Object.Named(message().name);
-            if (doneSchema != 0 && Link.AnyExist("ScriptParams", doneSchema))
-                PostMessage(self, "PlaySchema", LinkDest(Link.GetOne("ScriptParams", doneSchema)));
+            SetData("SchemaCount", remaining);
+            return;
         }
+        ClearData("CurrentSchema");
+        ClearData("SchemaCount");
+
+        local next = Link.GetOne("ScriptParams", schema);
+        if (next)
+            PostMessage(self, "PlaySchema", LinkDest(next));
     }
 }
 
@@ -353,7 +386,14 @@ class RenewableResource extends SqRootScript
 
     function ShouldRespawn()
     {
-        local arch = GetArch();
+        if (!Link.AnyExist("ScriptParams", self))
+            return false;
+        local source = Link.GetOne("ScriptParams", self);
+        local limit = LinkTools.LinkGetData(source, "");
+        if (typeof limit != "string" || limit == "" || limit.tointeger() <= 0)
+            return false;
+
+        local arch = LinkDest(source);
         if (arch == 0)
             return false;
         local invAlt = EquivalentArrow(arch);
@@ -368,8 +408,7 @@ class RenewableResource extends SqRootScript
                     total += Property.Possessed(item, "StackCount") ? Property.Get(item, "StackCount").tointeger() : 1;
             }
         }
-        local cap = LinkTools.LinkGetData(Link.GetOne("ScriptParams", self), "").tointeger();
-        return cap > total;
+        return limit.tointeger() > total;
     }
 
     function SpawnItem()
@@ -378,7 +417,6 @@ class RenewableResource extends SqRootScript
         if (arch == 0 || !Object.Exists(arch))
             return;
         local obj = Object.BeginCreate(arch);
-        Object.EndCreate(obj);
         if (obj == 0)
             return;
 
@@ -406,18 +444,13 @@ class RenewableResource extends SqRootScript
             }
         }
 
-        Object.Teleport(obj, vector(0, 0, 0), vector(0, 0, 0), self);
-        if (Object.InheritsFrom(obj, "Projectile"))
-        {
-            if (Property.Possessed(obj, "PhysInitVel"))
-                Property.Remove(obj, "PhysInitVel");
-            if (Property.Possessed(obj, "PhysType"))
-                Property.Remove(obj, "PhysType");
-        }
-        if (Object.InheritsFrom(obj, "Grenadz") && Property.Possessed(obj, "PhysType"))
+        if (Property.Possessed(obj, "PhysInitVel"))
+            Property.Remove(obj, "PhysInitVel");
+        if (Property.Possessed(obj, "PhysType"))
             Property.Remove(obj, "PhysType");
-
+        Object.Teleport(obj, vector(0, 0, 0), vector(0, 0, 0), self);
         Link.Create("ControlDevice", obj, self);
+        Object.EndCreate(obj);
     }
 
     function OnSim()
@@ -459,13 +492,17 @@ class MachineSlot extends SqRootScript
 
     function NotifySlot(msgName)
     {
-        if (message().contactSubmod == 0 && Link.AnyExist("ScriptParams", self))
+        local item = message().contactObj;
+        if (item <= 0)
+            return;
+        foreach (lnk in Link.GetAll("ScriptParams", self))
         {
-            local lnk = Link.GetOne("ScriptParams", self);
+            local slotStr = LinkTools.LinkGetData(lnk, "");
+            if (slotStr != "1" && slotStr != "2")
+                continue;
             local dst = LinkDest(lnk);
-            local slot = LinkTools.LinkGetData(lnk, "").tointeger();
             if (dst != 0 && Object.Exists(dst))
-                PostMessage(dst, msgName, message().contactObj, slot);
+                PostMessage(dst, msgName, item, slotStr.tointeger());
         }
     }
 
@@ -493,7 +530,8 @@ class TransmogrifyMachine extends SqRootScript
         if (marker == 0 || !Object.Exists(marker))
             return;
         Object.Teleport(obj, vector(0, 0, 0), vector(0, 0, 0), marker);
-        Physics.SetVelocity(obj, vector(0.0, 0.0, 0.1));
+        if (Physics.HasPhysics(obj))
+            Physics.SetVelocity(obj, vector(0.0, 0.0, 0.1));
     }
 
     function OnTurnOn() { OnActivate(); }

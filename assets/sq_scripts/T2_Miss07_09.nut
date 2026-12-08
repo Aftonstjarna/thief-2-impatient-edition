@@ -266,13 +266,31 @@ class SummonableGuard extends SqRootScript
         return 0;
     }
 
+    function DestroyRoutes()
+    {
+        local routes = [];
+        foreach (lnk in Link.GetAll("Route", self))
+            routes.append(lnk);
+        foreach (lnk in routes)
+            Link.Destroy(lnk);
+    }
+
     function OnMessage()
     {
         if (message().message.tolower() == "comearunnin")
         {
-            SetOneShotTimer("Delay", 1.5);
-            if (message().from != 0 && Object.Exists(message().from))
-                Link.Create("Route", self, message().from);
+            local source = message().from;
+            if (source == 0 || !Object.Exists(source) || Property.Get(self, "AI_Mode") == eAIMode.kAIM_Dead)
+                return;
+            if (!Link.AnyExist("Route", self, source))
+                Link.Create("Route", self, source);
+            if (IsDataSet("DeclampTimer"))
+            {
+                KillTimer(GetData("DeclampTimer"));
+                ClearData("DeclampTimer");
+            }
+            if (!IsDataSet("DelayTimer"))
+                SetData("DelayTimer", SetOneShotTimer("Delay", 1.5));
         }
     }
 
@@ -281,8 +299,9 @@ class SummonableGuard extends SqRootScript
         local nm = message().name;
         if (nm == "Delay")
         {
+            ClearData("DelayTimer");
             local dest = NextDest();
-            if (dest != 0)
+            if (dest != 0 && Property.Get(self, "AI_Mode") != eAIMode.kAIM_Dead)
             {
                 Property.Set(self, "AI_AlertCap", "Min level", 3);
                 AI.MakeGotoObjLoc(self, dest, eAIScriptSpeed.kFast, eAIActionPriority.kNormalPriorityAction);
@@ -290,6 +309,7 @@ class SummonableGuard extends SqRootScript
         }
         else if (nm == "Declamp")
         {
+            ClearData("DeclampTimer");
             Property.Set(self, "AI_AlertCap", "Min level", 0);
         }
     }
@@ -301,7 +321,7 @@ class SummonableGuard extends SqRootScript
             Link.AnyExist("Route", dest))
         {
             local next = LinkDest(Link.GetOne("Route", dest));
-            Link.DestroyMany("Route", self, 0);
+            DestroyRoutes();
             if (next != 0)
             {
                 Link.Create("Route", self, next);
@@ -310,8 +330,10 @@ class SummonableGuard extends SqRootScript
         }
         else
         {
-            Link.DestroyMany("Route", self, 0);
-            SetOneShotTimer("Declamp", 8.0);
+            DestroyRoutes();
+            if (IsDataSet("DeclampTimer"))
+                KillTimer(GetData("DeclampTimer"));
+            SetData("DeclampTimer", SetOneShotTimer("Declamp", 8.0));
         }
     }
 }
@@ -472,6 +494,12 @@ class Moseley extends Conspirator
             Quest.Set("GOAL_STATE_0", 3, 0);
     }
 
+    function OnAlertness()
+    {
+        if (message().level == eAIScriptAlertLevel.kHighAlert)
+            OnHighAlert();
+    }
+
     function OnHighAlert()
     {
         if (HaveNote() != 0)
@@ -492,7 +520,9 @@ class GoalScroll extends SqRootScript
 
     function OnFrobInvEnd()
     {
-        if (message().Frobber == Object.Named("Player"))
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (!aborted && message().Frobber == Object.Named("Player"))
         {
             Quest.Set("GOAL_STATE_1", 1, 0);
             SetOneShotTimer("ReadNoteVO", 0.1);
@@ -507,7 +537,12 @@ class GoalScroll extends SqRootScript
             if (c != 0 && !Object.InheritsFrom(c, "Avatar") && !Object.RenderedThisFrame(c))
                 Object.Teleport(self, vector(0, 0, 0), vector(0, 0, 0), c);
             if (!Physics.HasPhysics(self))
-                Property.Add(self, "PhysType");
+            {
+                if (Object.Exists("M-LetterDims"))
+                    Property.CopyFrom(self, "PhysType", "M-LetterDims");
+                else
+                    Property.Add(self, "PhysType");
+            }
             local mp = Object.Named("MostlyFrobInert");
             if (mp != 0 && Object.HasMetaProperty(self, mp))
                 Object.RemoveMetaProperty(self, mp);
@@ -531,6 +566,8 @@ class GoalScroll extends SqRootScript
         local nm = message().name;
         if (nm == "DistCheck")
         {
+            if (Quest.Get("GOAL_STATE_0") != 0)
+                return;
             local maxDist = Property.Possessed(self, "ScriptTiming") ? Property.Get(self, "ScriptTiming").tointeger() : 100;
             Property.SetSimple(self, "ScriptTiming", maxDist);
             local pos = Object.Position(self);
@@ -543,7 +580,8 @@ class GoalScroll extends SqRootScript
             local player = Object.Named("Player");
             if (player != 0 && (pos - Object.Position(player)).Length() > maxDist.tofloat())
                 Quest.Set("GOAL_STATE_0", 3, 0);
-            SetOneShotTimer("DistCheck", 3.0);
+            else
+                SetOneShotTimer("DistCheck", 3.0);
         }
         else if (nm == "ReadNoteVO")
         {
@@ -611,7 +649,7 @@ class PickPocketGoalScript extends SqRootScript
         if (!Property.Possessed(item, "FrobInfo") || (Property.Get(item, "FrobInfo", "World Action").tointeger() & 1) == 0)
             return false;
         local holder = LinkDest(lnk);
-        if (holder == 0 || !Property.Possessed(holder, "AI_Mode") || Property.Get(holder, "AI_Mode").tointeger() == 5)
+        if (holder == 0 || (Property.Possessed(holder, "AI_Mode") && Property.Get(holder, "AI_Mode").tointeger() == 5))
             return false;
         return true;
     }
@@ -630,12 +668,14 @@ class PickPocketGoalScript extends SqRootScript
     function Evaluate()
     {
         local want = TargetCount();
+        if (want <= 0 || Quest.Get("pickpockstat") == 1)
+            return;
         local picked = Quest.Get("DrSPocketOk");
         local left = RemainingCount();
-        if (left + picked < want)
-            Quest.Set("pickpockstat", -1, 0);
         if (picked >= want)
             Quest.Set("pickpockstat", 1, 0);
+        else if (left + picked < want)
+            Quest.Set("pickpockstat", -1, 0);
     }
 
     function OnDifficulty() { SetData("DiffLevel", message().difficulty); }
@@ -765,6 +805,12 @@ class ThePagan extends Conspirator
             Quest.Set("GOAL_STATE_0", 3, 0);
         else if (message().mode == 4 && HaveNote() != 0)
             Quest.Set("GOAL_STATE_0", 3, 0);
+    }
+
+    function OnAlertness()
+    {
+        if (message().level == eAIScriptAlertLevel.kHighAlert)
+            OnHighAlert();
     }
 
     function OnHighAlert()

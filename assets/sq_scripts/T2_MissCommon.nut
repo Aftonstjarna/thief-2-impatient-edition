@@ -93,7 +93,9 @@ class TheRecording extends SqRootScript
 
     function OnFrobInvEnd()
     {
-        if (!IsDataSet("Playing") || GetData("Playing").tointeger() == 0)
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (!aborted && (!IsDataSet("Playing") || GetData("Playing").tointeger() == 0))
         {
             if (Link.AnyExist("SoundDescription", self))
             {

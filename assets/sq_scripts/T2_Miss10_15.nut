@@ -122,7 +122,10 @@ class DewDropGhost extends SqRootScript
         {
             local schema = Object.Named("pg31001c");
             if (schema != 0)
-                Sound.PlaySchema(self, schema, self, 0);
+            {
+                if (!Sound.PlaySchemaAtLocation(self, schema, Object.Position(self)))
+                    Sound.PlaySchemaAtObject(self, schema, self);
+            }
             SetOneShotTimer("CutLight", 1.0);
             SetOneShotTimer("ByeBye", 24.0);
         }
@@ -179,45 +182,66 @@ class M13Goals extends SqRootScript
 {
     function OnContainer()
     {
-        if (message().event == 3)
+        if (self != Object.Named("Player") ||
+            (message().event != eContainsEvent.kContainAdd && message().event != eContainsEvent.kContainCombine))
             return;
         local obj = message().containee;
-        if (obj == 0 || !Property.Possessed(obj, "CombineType"))
+        if (obj == 0)
+            return;
+
+        if (obj == Quest.Get("goal_target_4"))
+        {
+            Quest.Set("GOAL_STATE_3", 1, 0);
+            Quest.Set("GOAL_STATE_4", 1, 0);
+            return;
+        }
+        if (!Property.Possessed(obj, "CombineType"))
             return;
 
         local ctype = Property.Get(obj, "CombineType").tostring();
-        if (ctype == "LCMask")
+        if (ctype == "LCMaskSpecial")
         {
-            local cnt = Property.Possessed(obj, "StackCount") ? Property.Get(obj, "StackCount").tointeger() : 0;
-            Quest.Set("GOAL_STATE_0", 1, 0);
-            if (cnt >= 3)
-                Quest.Set("GOAL_STATE_2", 1, 0);
-        }
-        else if (ctype == "LCMaskSpecial")
-        {
-            local existing = 0;
-            foreach (lnk in Link.GetAll("Contains", self))
-            {
-                local dst = LinkDest(lnk);
-                if (dst != obj && Property.Possessed(dst, "CombineType") && Property.Get(dst, "CombineType").tostring() == "LCMask")
-                {
-                    existing = dst;
-                    break;
-                }
-            }
-            if (existing != 0)
-                Container.Remove(existing, 0);
-            Property.SetSimple(obj, "CombineType", "LCMask");
-            if (existing != 0)
-                Container.Add(existing, self, 0, 1);
-            Quest.Set("GOAL_STATE_0", 1, 0);
             Quest.Set("GOAL_STATE_1", 1, 0);
+            PostMessage(self, "T2CombineSpecialMask", obj);
+        }
+        else if (ctype == "LCMask")
+        {
+            PostMessage(self, "T2CountMasks");
         }
         else if (ctype == "Cultivator")
         {
             Quest.Set("GOAL_STATE_4", 1, 0);
             Quest.Set("GOAL_STATE_3", 1, 0);
         }
+    }
+
+    function OnT2CombineSpecialMask()
+    {
+        local obj = message().data;
+        if (obj != 0 && Object.Exists(obj) && Link.AnyExist("Contains", self, obj) &&
+            Property.Possessed(obj, "CombineType") && Property.Get(obj, "CombineType").tostring() == "LCMaskSpecial")
+        {
+            local slot = Container.IsHeld(self, obj);
+            Property.SetSimple(obj, "CombineType", "LCMask");
+            Container.Remove(obj, self);
+            Container.Add(obj, self, slot, 1);
+        }
+        PostMessage(self, "T2CountMasks");
+    }
+
+    function OnT2CountMasks()
+    {
+        local count = 0;
+        foreach (lnk in Link.GetAll("Contains", self))
+        {
+            local item = LinkDest(lnk);
+            if (Property.Possessed(item, "CombineType") && Property.Get(item, "CombineType").tostring() == "LCMask")
+                count += Property.Possessed(item, "StackCount") ? Property.Get(item, "StackCount").tointeger() : 1;
+        }
+        if (count > 0)
+            Quest.Set("GOAL_STATE_0", 1, 0);
+        if (count >= 3)
+            Quest.Set("GOAL_STATE_2", 1, 0);
     }
 }
 
@@ -353,11 +377,10 @@ class CrazyClock extends SqRootScript
         local wasMidnight = (GetTimeProp() == 0);
         local norm = ((mins.tointeger() % 720) + 720) % 720;
         Property.SetSimple(self, "ScriptTiming", norm);
-        if (Property.Possessed(self, "JointPos"))
-        {
-            Property.Set(self, "JointPos", "Joint 1", (norm % 60) * 6.0);
-            Property.Set(self, "JointPos", "Joint 2", norm * 0.5);
-        }
+        if (!Property.Possessed(self, "JointPos"))
+            Property.Add(self, "JointPos");
+        Property.Set(self, "JointPos", "Joint 4", norm * 0.5);
+        Property.Set(self, "JointPos", "Joint 5", (norm % 60) * 6.0);
         local isMidnight = (norm == 0);
         if (isMidnight != wasMidnight)
             Link.BroadcastOnAllLinks(self, wasMidnight ? "TurnOff" : "TurnOn", "ControlDevice");
@@ -460,6 +483,12 @@ class AICatchPlayer extends SqRootScript
         }
     }
 
+    function OnAlertness()
+    {
+        if (message().level == eAIScriptAlertLevel.kHighAlert)
+            FailCatchGoal();
+    }
+
     function OnHighAlert()
     {
         FailCatchGoal();
@@ -471,6 +500,11 @@ class ConvJukebox extends SqRootScript
     function OnBeginScript()
     {
         Quest.SubscribeMsg(self, "LibBooks", 2);
+    }
+
+    function OnEndScript()
+    {
+        Quest.UnsubscribeMsg(self, "LibBooks");
     }
 
     function OnQuestChange()
@@ -525,12 +559,6 @@ class ConvJukebox extends SqRootScript
     }
 
     function OnTurnOn() { HandleTrigger(message().from); }
-
-    function OnMessage()
-    {
-        if (message().message == "TurnOn")
-            HandleTrigger(message().from);
-    }
 }
 
 class LibraryBook extends SqRootScript
@@ -590,6 +618,11 @@ class LibraryBook extends SqRootScript
     {
         Quest.SubscribeMsg(self, "LibBooks", 2);
         SetAmbientOn(!IsBookRead());
+    }
+
+    function OnEndScript()
+    {
+        Quest.UnsubscribeMsg(self, "LibBooks");
     }
 
     function OnQuestChange()
@@ -742,9 +775,18 @@ class MrCavador extends SqRootScript
         Quest.Set("GOAL_STATE_1", 3, 0);
     }
 
+    function OnKnockout()
+    {
+        local watches = [];
+        foreach (lnk in Link.GetAll("~AIWatchObj", self))
+            watches.append(lnk);
+        foreach (lnk in watches)
+            Link.Destroy(lnk);
+    }
+
     function OnAIModeChange()
     {
         if (message().mode == 5 && message().previous_mode != 5)
-            Link.DestroyMany("~AIWatchObj", self, 0);
+            OnKnockout();
     }
 }

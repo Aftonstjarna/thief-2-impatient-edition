@@ -13,3 +13,32 @@ ObjProp "CreateTrap" "Scripts"
 {
 	"Script 0" "T2TrapRelease"
 }
+
+// Also redirect Thief II archetype traps when instances have TrapFlags == 0.
+ObjProp "QuestVarTrigger" "Scripts"
+{
+	"Script 0" "T2TrigQVar"
+}
+
+ObjProp "QuestVarTrap" "Scripts"
+{
+	"Script 0" "T2TrapSetQVar"
+}
+
+ObjProp "PatrolTrap" "Scripts"
+{
+	"Script 0" "T2TrapPatrol"
+}
+
+ObjProp "TeleportTrap" "Scripts"
+{
+	"Script 0" "T2TrapTeleporter"
+}
+
+// Rotate-tweq torch sconces across miss4, miss8, miss9, miss11 need T2RotateLever
+// to sync with native FrobProxy levers and fire ControlDevice links on TweqComplete.
+ObjProp "TorchLever" "Scripts"
+{
+	"Script 0" "T2RotateLever"
+	"Don't Inherit" TRUE
+}
