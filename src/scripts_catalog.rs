@@ -1,15 +1,323 @@
 use crate::darkdb::remap_trapflags_script;
 use crate::overlay::OVERLAY_SCRIPTS;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+use zip::ZipArchive;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScriptSupport {
     Native(String),
     T2Squirrel,
     FmSquirrel,
+    ExternalPack(String),
     Missing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum KnownScriptPack {
+    TnhScriptSquirrel,
+    PublicScripts,
+}
+
+impl KnownScriptPack {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            KnownScriptPack::TnhScriptSquirrel => "tnhScript 3 (Squirrel)",
+            KnownScriptPack::PublicScripts => "PublicScripts (C++ / native DLL)",
+        }
+    }
+
+    pub fn remediation_hint(self) -> &'static str {
+        match self {
+            KnownScriptPack::TnhScriptSquirrel => {
+                "Download Squirrel scripts from github.com/whoopdedo/tnhscript (GPLv3) and pass --script-pack <PATH>"
+            }
+            KnownScriptPack::PublicScripts => {
+                "Provide a 64-bit PublicScripts DLL built from github.com/whoopdedo/publicscripts (GPLv2+) and pass --script-pack <PATH> --install-script-dlls"
+            }
+        }
+    }
+}
+
+const TNH_SCRIPT_SQUIRREL_CLASSES: &[&str] = &[
+    "tnhRootScript",
+    "GenericScript",
+    "GenericTrap",
+    "GenericTrigger",
+    "GenericControl",
+    "GenericScale",
+    "ScriptController",
+    "CommandControl",
+    "TrapMoveRelative",
+    "TrapCamAttach",
+    "TrapFreezePlayer",
+    "TrapRenderFlash",
+    "TrapFadeOut",
+    "ZeroGravRoom",
+    "KnockOnDoor",
+    "OnScreenText",
+    "SqDoor",
+];
+
+const PUBLIC_SCRIPTS_CLASSES: &[&str] = &[
+    "TrapMetaProp",
+    "ToolMP",
+    "TrapScrMsgRelay",
+    "TrapSMTrans",
+    "Forwarder",
+    "Validator",
+    "LinkTemplate",
+    "TrapTeleportDelta",
+    "RandomRelay",
+    "RandomRelay1x2",
+    "TrigSim",
+    "TrapStim",
+    "TimedStimulator",
+    "TrigOBBSpec",
+    "TrigBodyPickup",
+    "TrigDamageRTC",
+    "TrapHP",
+    "AIItemGiver",
+    "IntrinsicText",
+    "IntrinsicPlaque",
+    "IntrinsicCover",
+    "InvSchema",
+    "Sippable",
+    "Zapper",
+    "PhysModelCorrect",
+    "TrapPhantom",
+    "TrapMotion",
+    "TrapCamShift",
+    "TrigAIAwareShift",
+    "Spy",
+    "TrapTimer",
+    "TrapFlipFlop",
+    "TrapCinema",
+    "TrapQVarText",
+    "QVarPlaque",
+    "QVarScroll",
+    "TrapMissionQVar",
+    "TrapCampaignQVar",
+    "TrigQuestVar",
+    "TrigQVarChange",
+    "TrapQVarFilter",
+    "BasePostRead",
+    "PostReadPlaque",
+    "PostReadBook",
+    "PostReadScroll",
+    "TrigWaypoint",
+    "TrapDestroyDoor",
+    "TrigOBBCreature",
+    "TrapFader",
+    "Transmogrify",
+    "TrapRequireOne",
+    "TrapRequireOneOnly",
+    "TrapSquelch",
+    "PropertyScript",
+    "TrapProperty",
+    "Burplauncher",
+    "CollapseFloor",
+    "Elemental",
+    "FireElement",
+    "FireElemSparx",
+    "HotPlate",
+    "HotPlateControl",
+    "ModelByCount",
+    "SecureDoor",
+    "StickyVines",
+    "JunkVines",
+    "TrapCreate",
+    "WatchMe",
+    "WindowShade",
+    "ControlWindowShade",
+    "TrapSlayer",
+    "TrapTerminator",
+    "CorpseFrobFixed",
+    "FireShadowEcology",
+    "FireShadowFlee",
+    "ReallyLocked",
+    "FactoryBase",
+    "FactoryLever",
+    "FactoryCauldronLever",
+    "FactoryMoldLever",
+    "FactoryMold",
+    "MoldSocket",
+    "FactoryCauldron",
+    "FactoryGauge",
+    "FactoryLight",
+    "FactoryWork",
+    "Prisoner",
+    "ResetLockbox",
+    "TrapSecureDoor",
+    "TrigOBBPlayerStuff",
+    "CuttyCell",
+    "NearCuttyCell",
+    "ConvControl",
+    "ConvSpeaker",
+    "HeStartedIt",
+    "Horn",
+    "MagicBones",
+    "MagicCoffin",
+    "TrapAIWake",
+    "WakeableAI",
+    "CleanObjDestroy",
+];
+
+pub fn identify_known_pack(script_name: &str) -> Option<KnownScriptPack> {
+    if TNH_SCRIPT_SQUIRREL_CLASSES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(script_name))
+    {
+        return Some(KnownScriptPack::TnhScriptSquirrel);
+    }
+    if PUBLIC_SCRIPTS_CLASSES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(script_name))
+    {
+        return Some(KnownScriptPack::PublicScripts);
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternalScriptNut {
+    pub pack_label: String,
+    pub rel_name: String,
+    pub bytes: Vec<u8>,
+    pub classes: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternalScriptDll {
+    pub pack_label: String,
+    pub mod_stem: String,
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub classes: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ExternalScriptPacks {
+    pub nuts: Vec<ExternalScriptNut>,
+    pub dlls: Vec<ExternalScriptDll>,
+}
+
+fn pack_label_from_path(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pack")
+        .to_string()
+}
+
+fn push_external_file(
+    packs: &mut ExternalScriptPacks,
+    pack_label: &str,
+    rel_name: &str,
+    bytes: Vec<u8>,
+) {
+    let norm = rel_name.replace('\\', "/");
+    let low = norm.to_ascii_lowercase();
+    let fname = norm.rsplit('/').next().unwrap_or(&norm);
+    let fname_low = fname.to_ascii_lowercase();
+
+    if low.ends_with(".nut") {
+        let text = String::from_utf8_lossy(&bytes);
+        let classes = extract_squirrel_classes(&text);
+        packs.nuts.push(ExternalScriptNut {
+            pack_label: pack_label.to_string(),
+            rel_name: norm,
+            bytes,
+            classes,
+        });
+    } else if let Some(mod_stem) = fname_low.strip_suffix("-windows-x86_64.dll") {
+        let mut classes = extract_sscr_class_names(&bytes);
+        if mod_stem == "nvscript" {
+            classes.extend(extract_nvscript_class_names(&bytes));
+        }
+        packs.dlls.push(ExternalScriptDll {
+            pack_label: pack_label.to_string(),
+            mod_stem: mod_stem.to_string(),
+            filename: fname.to_string(),
+            bytes,
+            classes,
+        });
+    }
+}
+
+impl ExternalScriptPacks {
+    pub fn load(paths: &[PathBuf]) -> Result<Self, String> {
+        let mut packs = Self::default();
+        for path in paths {
+            if !path.exists() {
+                return Err(format!("Script pack path does not exist: {}", path.display()));
+            }
+            let label = pack_label_from_path(path);
+            if path.is_dir() {
+                for dent in WalkDir::new(path).into_iter().flatten() {
+                    if !dent.file_type().is_file() {
+                        continue;
+                    }
+                    let Ok(rel) = dent.path().strip_prefix(path) else {
+                        continue;
+                    };
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let low = rel_str.to_ascii_lowercase();
+                    if low.ends_with(".nut") || low.ends_with("-windows-x86_64.dll") {
+                        let bytes = fs::read(dent.path())
+                            .map_err(|e| format!("Read {}: {}", dent.path().display(), e))?;
+                        push_external_file(&mut packs, &label, &rel_str, bytes);
+                    }
+                }
+            } else {
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if fname.ends_with(".zip") || fname.ends_with(".kpf") {
+                    let f = File::open(path)
+                        .map_err(|e| format!("Open script pack {}: {}", path.display(), e))?;
+                    let mut za = ZipArchive::new(f)
+                        .map_err(|e| format!("Invalid zip {}: {}", path.display(), e))?;
+                    for i in 0..za.len() {
+                        let mut e = za.by_index(i).map_err(|err| err.to_string())?;
+                        if e.is_dir() {
+                            continue;
+                        }
+                        let rel = e.name().replace('\\', "/");
+                        let rel = rel.trim_start_matches('/').to_string();
+                        let low = rel.to_ascii_lowercase();
+                        if low.starts_with("__macosx/") {
+                            continue;
+                        }
+                        if low.ends_with(".nut") || low.ends_with("-windows-x86_64.dll") {
+                            let mut buf = Vec::with_capacity(e.size() as usize);
+                            e.read_to_end(&mut buf).map_err(|err| err.to_string())?;
+                            push_external_file(&mut packs, &label, &rel, buf);
+                        }
+                    }
+                } else if fname.ends_with(".nut") || fname.ends_with("-windows-x86_64.dll") {
+                    let bytes =
+                        fs::read(path).map_err(|e| format!("Read {}: {}", path.display(), e))?;
+                    let rel_name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("script");
+                    push_external_file(&mut packs, &label, rel_name, bytes);
+                } else {
+                    return Err(format!(
+                        "Unsupported script pack {}: expected a .nut, *-windows-x86_64.dll, .zip, .kpf, or directory",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Ok(packs)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +332,7 @@ pub struct ScriptCatalog {
     native_scripts: HashMap<String, String>,
     t2_squirrel_scripts: HashSet<String>,
     fm_squirrel_scripts: HashSet<String>,
+    external_pack_scripts: HashMap<String, String>,
 }
 
 struct PeSection {
@@ -281,7 +590,11 @@ pub(crate) fn extract_squirrel_classes(nut_text: &str) -> BTreeSet<String> {
 }
 
 impl ScriptCatalog {
-    pub(crate) fn load(remaster_dir: Option<&Path>, fm_squirrel_sources: &[String]) -> Self {
+    pub(crate) fn load(
+        remaster_dir: Option<&Path>,
+        fm_squirrel_sources: &[String],
+        external_packs: &ExternalScriptPacks,
+    ) -> Self {
         let mut native_modules = BTreeSet::new();
         let mut native_scripts: HashMap<String, String> = HashMap::new();
 
@@ -331,11 +644,29 @@ impl ScriptCatalog {
             }
         }
 
+        let mut external_pack_scripts = HashMap::new();
+        for nut in &external_packs.nuts {
+            for cls in &nut.classes {
+                external_pack_scripts
+                    .entry(cls.to_ascii_lowercase())
+                    .or_insert_with(|| nut.pack_label.clone());
+            }
+        }
+        for dll in &external_packs.dlls {
+            native_modules.insert(dll.mod_stem.clone());
+            for cls in &dll.classes {
+                external_pack_scripts
+                    .entry(cls.to_ascii_lowercase())
+                    .or_insert_with(|| dll.pack_label.clone());
+            }
+        }
+
         Self {
             native_modules,
             native_scripts,
             t2_squirrel_scripts,
             fm_squirrel_scripts,
+            external_pack_scripts,
         }
     }
 
@@ -358,6 +689,9 @@ impl ScriptCatalog {
         }
         if self.t2_squirrel_scripts.contains(&low) {
             return ScriptSupport::T2Squirrel;
+        }
+        if let Some(pack_label) = self.external_pack_scripts.get(&low) {
+            return ScriptSupport::ExternalPack(pack_label.clone());
         }
         if let Some(mod_name) = self.native_scripts.get(&low) {
             return ScriptSupport::Native(mod_name.clone());
@@ -413,13 +747,73 @@ mod tests {
         assert!(classes.contains("HelperDoor"));
         assert!(!classes.contains("Ignored"));
 
-        let cat = ScriptCatalog::load(None, &[sample.to_string()]);
+        let cat = ScriptCatalog::load(None, &[sample.to_string()], &ExternalScriptPacks::default());
         assert_eq!(cat.classify_script("CustomTrap"), ScriptSupport::FmSquirrel);
         assert_eq!(cat.classify_script("TrapRelay"), ScriptSupport::T2Squirrel);
         assert_eq!(cat.classify_script("Phantom"), ScriptSupport::T2Squirrel);
         assert_eq!(cat.classify_script("UnknownModTrap"), ScriptSupport::Missing);
         assert_eq!(cat.classify_module("tnhScript"), ModuleSupport::Unsupported32Bit);
         assert_eq!(cat.classify_module("miss16.osm"), ModuleSupport::T2SquirrelEmulated);
+    }
+
+    #[test]
+    fn test_identify_known_pack_and_external_packs() {
+        assert_eq!(
+            identify_known_pack("generictrap"),
+            Some(KnownScriptPack::TnhScriptSquirrel)
+        );
+        assert_eq!(
+            identify_known_pack("SqDoor"),
+            Some(KnownScriptPack::TnhScriptSquirrel)
+        );
+        assert_eq!(
+            identify_known_pack("TrapMetaProp"),
+            Some(KnownScriptPack::PublicScripts)
+        );
+        assert_eq!(
+            identify_known_pack("FactoryLever"),
+            Some(KnownScriptPack::PublicScripts)
+        );
+        assert_eq!(identify_known_pack("CompletelyCustomThing"), None);
+
+        let tmp = std::env::temp_dir().join("t2_ext_pack_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("tnh_pack/sq_scripts")).unwrap();
+        fs::write(
+            tmp.join("tnh_pack/sq_scripts/tnhScript.nut"),
+            "class GenericTrap extends SqRootScript {}\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("tnh_pack/customosm-windows-x86_64.dll"), b"MZ").unwrap();
+
+        let zip_path = tmp.join("extra_pack.zip");
+        {
+            use std::io::Write;
+            use zip::write::SimpleFileOptions;
+            let mut zw = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            zw.start_file("sq_scripts/SqDoor.nut", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"class SqDoor extends SqRootScript {}\n").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let packs = ExternalScriptPacks::load(&[tmp.join("tnh_pack"), zip_path]).unwrap();
+        assert_eq!(packs.nuts.len(), 2);
+        assert_eq!(packs.dlls.len(), 1);
+        assert_eq!(packs.dlls[0].mod_stem, "customosm");
+
+        let cat = ScriptCatalog::load(None, &[], &packs);
+        assert_eq!(
+            cat.classify_script("GenericTrap"),
+            ScriptSupport::ExternalPack("tnh_pack".to_string())
+        );
+        assert_eq!(
+            cat.classify_script("SqDoor"),
+            ScriptSupport::ExternalPack("extra_pack".to_string())
+        );
+        assert_eq!(cat.classify_module("customosm"), ModuleSupport::Native64);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

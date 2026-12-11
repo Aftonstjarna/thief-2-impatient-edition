@@ -76,6 +76,14 @@ struct Cli {
     /// Convert a Thief II FM (.zip or directory) into a Remastered .kpf archive
     #[arg(long, value_name = "FM_PATH")]
     fm: Option<PathBuf>,
+
+    /// External Squirrel (.nut/.zip/dir) or 64-bit OSM DLL script pack (repeatable)
+    #[arg(long = "script-pack", value_name = "PATH")]
+    script_packs: Vec<PathBuf>,
+
+    /// Install external 64-bit *-windows-x86_64.dll files from --script-pack into the Remastered folder
+    #[arg(long)]
+    install_script_dlls: bool,
 }
 
 fn attach_parent_console_if_windows() {
@@ -160,7 +168,7 @@ fn run_cli(args: Cli) -> Result<(), String> {
 
     if let Some(fm_path) = args.fm_scan.as_deref() {
         let rem_dir = args.remaster.or_else(detect_remaster_install);
-        let rep = scan_fm(fm_path, rem_dir.as_deref())?;
+        let rep = scan_fm(fm_path, rem_dir.as_deref(), &args.script_packs)?;
         print!("{}", rep.format_human());
         return Ok(());
     }
@@ -175,7 +183,7 @@ fn run_cli(args: Cli) -> Result<(), String> {
     };
 
     if let Some(fm_path) = args.fm {
-        let scan = scan_fm(&fm_path, Some(&rem_dir))?;
+        let scan = scan_fm(&fm_path, Some(&rem_dir), &args.script_packs)?;
         print!("{}", scan.format_human());
         let needs_ff = !options.skip_movies && scan.avi_count > 0;
         let ff = resolve_ffmpeg_if_needed(needs_ff, args.ffmpeg.as_deref(), args.download_ffmpeg)?;
@@ -189,6 +197,8 @@ fn run_cli(args: Cli) -> Result<(), String> {
             output_kpf,
             ffmpeg_path: ff,
             options,
+            script_packs: args.script_packs,
+            install_script_dlls: args.install_script_dlls,
         };
         let (rep, ver) = build_fm_kpf(&cfg, |frac, msg| {
             println!("[{:3}%] {}", (frac * 100.0) as u32, msg);

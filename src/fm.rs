@@ -7,11 +7,13 @@ use crate::darkdb::{
     collect_mission_scripts, generate_diff_fix_dml, generate_fm_diff_fix_nut,
     generate_safe_gam_compat_dml, generate_trapflags_dml, parse_dark_db, DarkDbChunkData,
 };
-use crate::dml::{ensure_squirrel_directive, patch_dml_content};
+use crate::dml::{ensure_script_directives, extract_unfingerprinted_dbmod_scripts, patch_dml_content};
 use crate::ffmpeg::{convert_movies_parallel, extract_mission_thumbs_only, MovieJob};
 use crate::imgconv::{dds_to_png, make_campaign_image_png, resize_png_to_thumb};
 use crate::overlay::{OVERLAY_MATERIALS, OVERLAY_SCRIPTS};
-use crate::scripts_catalog::{ModuleSupport, ScriptCatalog, ScriptSupport};
+use crate::scripts_catalog::{
+    identify_known_pack, ExternalScriptPacks, ModuleSupport, ScriptCatalog, ScriptSupport,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Cursor;
@@ -81,7 +83,10 @@ pub struct FmPreflightReport {
     pub native_scripts: BTreeMap<String, (String, usize)>,
     pub t2_squirrel_scripts: BTreeMap<String, usize>,
     pub fm_squirrel_scripts: BTreeMap<String, usize>,
+    pub external_pack_scripts: BTreeMap<String, (String, usize)>,
     pub missing_scripts: BTreeMap<String, usize>,
+    pub missing_by_known_pack: BTreeMap<String, (String, Vec<String>)>,
+    pub external_script_dlls: Vec<String>,
     pub dds_count: usize,
     pub avi_count: usize,
     pub dml_count: usize,
@@ -132,17 +137,41 @@ impl FmPreflightReport {
         if !self.bundled_osms.is_empty() {
             out.push_str(&format!("Bundled .osm:  {:?}\n", self.bundled_osms));
         }
+        if !self.external_script_dlls.is_empty() {
+            out.push_str(&format!(
+                "External DLLs: {:?} (must be in game root via --install-script-dlls)\n",
+                self.external_script_dlls
+            ));
+        }
         out.push_str(&format!(
-            "Scripts Used:  native={}, t2_squirrel={}, fm_squirrel={}, missing={}\n",
+            "Scripts Used:  native={}, t2_squirrel={}, fm_squirrel={}, external_pack={}, missing={}\n",
             self.native_scripts.len(),
             self.t2_squirrel_scripts.len(),
             self.fm_squirrel_scripts.len(),
+            self.external_pack_scripts.len(),
             self.missing_scripts.len()
         ));
         if !self.missing_scripts.is_empty() {
-            out.push_str("Missing Scripts:\n");
-            for (name, cnt) in &self.missing_scripts {
-                out.push_str(&format!("  - {} ({} obj)\n", name, cnt));
+            let mut grouped_names = BTreeSet::new();
+            for (pack_name, (hint, scripts)) in &self.missing_by_known_pack {
+                out.push_str(&format!("Missing Scripts ({}):\n", pack_name));
+                out.push_str(&format!("  Hint: {}\n", hint));
+                for sname in scripts {
+                    grouped_names.insert(sname.clone());
+                    let cnt = self.missing_scripts.get(sname).copied().unwrap_or(0);
+                    out.push_str(&format!("  - {} ({} obj)\n", sname, cnt));
+                }
+            }
+            let remaining: Vec<(&String, &usize)> = self
+                .missing_scripts
+                .iter()
+                .filter(|(k, _)| !grouped_names.contains(*k))
+                .collect();
+            if !remaining.is_empty() {
+                out.push_str("Missing Scripts (Other):\n");
+                for (name, cnt) in remaining {
+                    out.push_str(&format!("  - {} ({} obj)\n", name, cnt));
+                }
             }
         }
         out
@@ -156,6 +185,8 @@ pub struct FmBuildConfig {
     pub output_kpf: PathBuf,
     pub ffmpeg_path: Option<PathBuf>,
     pub options: BuildOptions,
+    pub script_packs: Vec<PathBuf>,
+    pub install_script_dlls: bool,
 }
 
 fn is_ignored_fm_entry(low: &str) -> bool {
@@ -606,12 +637,17 @@ fn parse_fm_gams(
     gams
 }
 
-pub fn scan_fm(fm_path: &Path, remaster_dir: Option<&Path>) -> Result<FmPreflightReport, String> {
+pub fn scan_fm(
+    fm_path: &Path,
+    remaster_dir: Option<&Path>,
+    script_packs: &[PathBuf],
+) -> Result<FmPreflightReport, String> {
+    let packs = ExternalScriptPacks::load(script_packs)?;
     let mut opened_zips = HashMap::new();
     let entries = load_fm_entries(fm_path, &mut opened_zips)?;
     let meta = extract_fm_metadata(fm_path, &entries, &mut opened_zips);
     let fm_nuts = read_fm_squirrel_sources(&entries, &mut opened_zips);
-    let catalog = ScriptCatalog::load(remaster_dir, &fm_nuts);
+    let catalog = ScriptCatalog::load(remaster_dir, &fm_nuts, &packs);
 
     let gams = parse_fm_gams(&entries, &mut opened_zips);
     let custom_gams_in_fm: BTreeSet<String> = gams.keys().cloned().collect();
@@ -678,7 +714,9 @@ pub fn scan_fm(fm_path: &Path, remaster_dir: Option<&Path>) -> Result<FmPrefligh
     let mut native_scripts = BTreeMap::new();
     let mut t2_squirrel_scripts = BTreeMap::new();
     let mut fm_squirrel_scripts = BTreeMap::new();
+    let mut external_pack_scripts = BTreeMap::new();
     let mut missing_scripts = BTreeMap::new();
+    let mut missing_by_known_pack: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     for (name, cnt) in script_counts {
         match catalog.classify_script(&name) {
             ScriptSupport::Native(mod_name) => {
@@ -690,11 +728,21 @@ pub fn scan_fm(fm_path: &Path, remaster_dir: Option<&Path>) -> Result<FmPrefligh
             ScriptSupport::FmSquirrel => {
                 fm_squirrel_scripts.insert(name, cnt);
             }
+            ScriptSupport::ExternalPack(pack_label) => {
+                external_pack_scripts.insert(name, (pack_label, cnt));
+            }
             ScriptSupport::Missing => {
+                if let Some(known) = identify_known_pack(&name) {
+                    let entry = missing_by_known_pack
+                        .entry(known.display_name().to_string())
+                        .or_insert_with(|| (known.remediation_hint().to_string(), Vec::new()));
+                    entry.1.push(name.clone());
+                }
                 missing_scripts.insert(name, cnt);
             }
         }
     }
+    let external_script_dlls: Vec<String> = packs.dlls.iter().map(|d| d.filename.clone()).collect();
 
     let dds_count = entries.keys().filter(|k| k.ends_with(".dds")).count();
     let avi_count = entries.keys().filter(|k| k.ends_with(".avi")).count();
@@ -721,7 +769,10 @@ pub fn scan_fm(fm_path: &Path, remaster_dir: Option<&Path>) -> Result<FmPrefligh
         native_scripts,
         t2_squirrel_scripts,
         fm_squirrel_scripts,
+        external_pack_scripts,
         missing_scripts,
+        missing_by_known_pack,
+        external_script_dlls,
         dds_count,
         avi_count,
         dml_count,
@@ -862,9 +913,77 @@ fn stage_fm_movies<F: FnMut(f32, &str) + Send>(
     Ok(thumbs)
 }
 
+const VANILLA_SCRIPT_STEMS: &[&str] = &[
+    "gen", "convict", "squirrel", "nvscript", "miss01", "miss02", "miss03", "miss04", "miss05",
+    "miss06", "miss07", "miss08", "miss09", "miss10", "miss11", "miss12", "miss13", "miss14",
+    "miss15", "miss16",
+];
+
+fn stage_external_pack_nuts(
+    packs: &ExternalScriptPacks,
+    filtered: &mut BTreeMap<String, StagedEntry>,
+) {
+    for nut in &packs.nuts {
+        let rel_trim = nut.rel_name.trim_start_matches('/');
+        let rel_low = rel_trim.to_ascii_lowercase();
+        let stripped = if let Some(pos) = rel_low.find("sq_scripts/") {
+            &rel_trim[pos + "sq_scripts/".len()..]
+        } else {
+            rel_trim
+        };
+        let stripped = stripped.trim_start_matches('/');
+        if stripped.is_empty() {
+            continue;
+        }
+        let kpf_rel = if stripped.eq_ignore_ascii_case("init.nut") {
+            format!("sq_scripts/pack_{}_init.nut", slugify(&nut.pack_label))
+        } else {
+            format!("sq_scripts/{}", stripped)
+        };
+        let low = kpf_rel.to_ascii_lowercase();
+        if !filtered.contains_key(&low) {
+            stage_memory(filtered, kpf_rel, nut.bytes.clone());
+        }
+    }
+}
+
+fn collect_required_gam_scripts(
+    filtered: &BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+    catalog: &ScriptCatalog,
+    packs: &ExternalScriptPacks,
+) -> Vec<String> {
+    let mut required = vec!["squirrel".to_string()];
+    let mut seen: BTreeSet<String> = ["squirrel".to_string()].into_iter().collect();
+
+    for (low, entry) in filtered {
+        if low.starts_with("dbmods/") && low.ends_with(".dml") {
+            if let Ok(raw) = entry.src.read_bytes(opened_zips) {
+                for mname in extract_unfingerprinted_dbmod_scripts(&raw) {
+                    let supported = mname.eq_ignore_ascii_case("squirrel")
+                        || matches!(catalog.classify_module(&mname), ModuleSupport::Native64);
+                    if supported && seen.insert(mname.to_ascii_lowercase()) {
+                        required.push(mname);
+                    }
+                }
+            }
+        }
+    }
+
+    for dll in &packs.dlls {
+        if seen.insert(dll.mod_stem.to_ascii_lowercase()) {
+            required.push(dll.mod_stem.clone());
+        }
+    }
+
+    required
+}
+
 fn inject_fm_compat_overlays(
     meta: &FmMetadata,
     report: &FmPreflightReport,
+    remaster_dir: &Path,
+    packs: &ExternalScriptPacks,
     filtered: &mut BTreeMap<String, StagedEntry>,
     opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
 ) {
@@ -882,13 +1001,16 @@ fn inject_fm_compat_overlays(
         }
     }
 
+    let catalog = ScriptCatalog::load(Some(remaster_dir), &[], packs);
+    let required_scripts = collect_required_gam_scripts(filtered, opened_zips, &catalog, packs);
+
     for gname in &gam_names {
         let dml_key = format!("{}.dml", gname);
         let updated = filtered
             .get(&dml_key)
             .and_then(|e| e.src.read_bytes(opened_zips).ok())
-            .map(|b| ensure_squirrel_directive(&b))
-            .unwrap_or_else(|| b"DML1\r\n\r\n#script \"squirrel\"\r\n".to_vec());
+            .map(|b| ensure_script_directives(&b, &required_scripts))
+            .unwrap_or_else(|| ensure_script_directives(b"DML1\r\n", &required_scripts));
         stage_memory(filtered, dml_key, updated);
 
         if let Some(gam_db) = gams.get(gname) {
@@ -954,7 +1076,8 @@ pub fn build_fm_kpf<F: FnMut(f32, &str) + Send>(
     mut on_progress: F,
 ) -> Result<(FmPreflightReport, VerificationReport), String> {
     on_progress(0.02, "Running FM script & asset preflight scan...");
-    let report = scan_fm(&cfg.fm_path, Some(&cfg.remaster_dir))?;
+    let packs = ExternalScriptPacks::load(&cfg.script_packs)?;
+    let report = scan_fm(&cfg.fm_path, Some(&cfg.remaster_dir), &cfg.script_packs)?;
     if report.meta.missions.is_empty() {
         return Err(format!("No miss*.mis files found in FM {}", cfg.fm_path.display()));
     }
@@ -979,6 +1102,7 @@ pub fn build_fm_kpf<F: FnMut(f32, &str) + Send>(
         fm_logo_pcx,
         fm_cfg_text,
     } = apply_fm_overlay(fm_entries, &mut filtered, &mut opened_zips)?;
+    stage_external_pack_nuts(&packs, &mut filtered);
 
     let work_tmp_dir = cfg
         .output_kpf
@@ -1026,10 +1150,48 @@ pub fn build_fm_kpf<F: FnMut(f32, &str) + Send>(
         build_fm_cfg(fm_cfg_text.as_deref(), &report.meta),
     );
 
-    inject_fm_compat_overlays(&report.meta, &report, &mut filtered, &mut opened_zips);
+    inject_fm_compat_overlays(
+        &report.meta,
+        &report,
+        &cfg.remaster_dir,
+        &packs,
+        &mut filtered,
+        &mut opened_zips,
+    );
 
     let verify_rep =
         write_and_verify_kpf(&cfg.output_kpf, &work_tmp_dir, filtered, opened_zips, &mut on_progress)?;
+
+    if !packs.dlls.is_empty() {
+        if cfg.install_script_dlls {
+            for dll in &packs.dlls {
+                if VANILLA_SCRIPT_STEMS.contains(&dll.mod_stem.as_str()) {
+                    return Err(format!(
+                        "Refusing to overwrite protected vanilla script DLL: {}",
+                        dll.filename
+                    ));
+                }
+                let dst = cfg.remaster_dir.join(&dll.filename);
+                fs::write(&dst, &dll.bytes)
+                    .map_err(|e| format!("Install script DLL {}: {}", dst.display(), e))?;
+                on_progress(
+                    0.96,
+                    &format!("Installed 64-bit script DLL into game folder: {}", dll.filename),
+                );
+            }
+        } else {
+            let names: Vec<&str> = packs.dlls.iter().map(|d| d.filename.as_str()).collect();
+            on_progress(
+                0.96,
+                &format!(
+                    "Note: external 64-bit DLL(s) [{}] were not copied to {}. Pass --install-script-dlls or copy them manually (KEX LoadNativeModule ignores DLLs inside .kpf).",
+                    names.join(", "),
+                    cfg.remaster_dir.display()
+                ),
+            );
+        }
+    }
+
     Ok((report, verify_rep))
 }
 
@@ -1121,7 +1283,7 @@ mod tests {
             zw.finish().unwrap();
         }
 
-        let scan = scan_fm(&fm_zip, Some(&rem)).unwrap();
+        let scan = scan_fm(&fm_zip, Some(&rem), &[]).unwrap();
         assert_eq!(scan.meta.title, "Shadow Clock");
         assert_eq!(scan.meta.author, "Garrett & Co");
         assert_eq!(scan.meta.slug, "shadow_clock");
@@ -1142,6 +1304,8 @@ mod tests {
                 skip_movies: true,
                 ..BuildOptions::default()
             },
+            script_packs: Vec::new(),
+            install_script_dlls: false,
         };
         let (_rep, ver) = build_fm_kpf(&cfg, |_, _| {}).expect("build_fm_kpf");
         assert!(ver.is_ok());
@@ -1157,6 +1321,106 @@ mod tests {
         assert!(names.contains(&"dbmods/miss20.mis/92_fix_trapflags.dml".to_string()));
         assert!(names.contains(&"dbmods/miss20.mis/90_fix_diffdestr.dml".to_string()));
         assert!(names.contains(&"menu/miss/miss20.png".to_string()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_script_pack_resolution_hoisting_and_dll_install() {
+        let tmp = std::env::temp_dir().join("t2_fm_script_pack_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let t2 = tmp.join("t2");
+        let rem = tmp.join("remaster");
+        let fm_dir = tmp.join("fm_src");
+        let pack_dir = tmp.join("tnh_pack");
+        fs::create_dir_all(t2.join("RES")).unwrap();
+        fs::create_dir_all(rem.join("fms")).unwrap();
+        fs::create_dir_all(fm_dir.join("dbmods/dark.gam")).unwrap();
+        fs::create_dir_all(pack_dir.join("sq_scripts")).unwrap();
+
+        fs::write(t2.join("dark.gam"), build_minimal_db(&[])).unwrap();
+        fs::write(t2.join("miss1.mis"), build_minimal_db(&[])).unwrap();
+        for rp in ["thief.kpf", "thiefee.kpf"] {
+            ZipWriter::new(File::create(rem.join(rp)).unwrap())
+                .finish()
+                .unwrap();
+        }
+        fs::write(rem.join("Thief1Remastered.exe"), b"MZ").unwrap();
+
+        let mut m_scripts = Vec::new();
+        m_scripts.extend_from_slice(&102i32.to_le_bytes());
+        m_scripts.extend_from_slice(&132u32.to_le_bytes());
+        let mut s0 = [0u8; 32];
+        s0[..11].copy_from_slice(b"GenericTrap");
+        m_scripts.extend_from_slice(&s0);
+        m_scripts.extend_from_slice(&[0u8; 96 + 4]);
+        let mis_bytes = build_minimal_db(&[("P$Scripts", &m_scripts)]);
+
+        fs::write(fm_dir.join("miss21.mis"), mis_bytes).unwrap();
+        fs::write(
+            fm_dir.join("dbmods/dark.gam/10_extra.dml"),
+            b"DML1\r\n#script \"testmod\"\r\n",
+        )
+        .unwrap();
+
+        fs::write(
+            pack_dir.join("sq_scripts/tnhScript.nut"),
+            "class GenericTrap extends SqRootScript {}\n",
+        )
+        .unwrap();
+        fs::write(
+            pack_dir.join("sq_scripts/init.nut"),
+            "// pack initializer\n",
+        )
+        .unwrap();
+        fs::write(pack_dir.join("testmod-windows-x86_64.dll"), b"MZ").unwrap();
+
+        let missing_scan = scan_fm(&fm_dir, Some(&rem), &[]).unwrap();
+        assert_eq!(missing_scan.rating, CompatibilityRating::Unsupported);
+        assert!(missing_scan.missing_scripts.contains_key("GenericTrap"));
+        assert!(missing_scan.missing_by_known_pack.contains_key("tnhScript 3 (Squirrel)"));
+
+        let resolved_scan =
+            scan_fm(&fm_dir, Some(&rem), std::slice::from_ref(&pack_dir)).unwrap();
+        assert_eq!(resolved_scan.rating, CompatibilityRating::High);
+        assert!(resolved_scan.missing_scripts.is_empty());
+        assert!(resolved_scan.external_pack_scripts.contains_key("GenericTrap"));
+        assert_eq!(
+            resolved_scan.external_script_dlls,
+            vec!["testmod-windows-x86_64.dll".to_string()]
+        );
+
+        let out_kpf = rem.join("fms/pack_test.kpf");
+        let mut cfg = FmBuildConfig {
+            fm_path: fm_dir,
+            t2_dir: t2,
+            remaster_dir: rem.clone(),
+            output_kpf: out_kpf.clone(),
+            ffmpeg_path: None,
+            options: BuildOptions {
+                skip_movies: true,
+                ..BuildOptions::default()
+            },
+            script_packs: vec![pack_dir],
+            install_script_dlls: false,
+        };
+        let (_rep, ver) = build_fm_kpf(&cfg, |_, _| {}).expect("build without dll install");
+        assert!(ver.is_ok());
+        assert!(!ver.has_init_nut);
+        assert!(!rem.join("testmod-windows-x86_64.dll").exists());
+
+        let mut za = ZipArchive::new(File::open(&out_kpf).unwrap()).unwrap();
+        assert!(za.by_name("sq_scripts/tnhScript.nut").is_ok());
+        assert!(za.by_name("sq_scripts/pack_tnh_pack_init.nut").is_ok());
+        let mut dark_dml = String::new();
+        std::io::Read::read_to_string(&mut za.by_name("dark.gam.dml").unwrap(), &mut dark_dml)
+            .unwrap();
+        assert!(dark_dml.contains("#script \"squirrel\""));
+        assert!(dark_dml.contains("#script \"testmod\""));
+
+        cfg.install_script_dlls = true;
+        build_fm_kpf(&cfg, |_, _| {}).expect("build with dll install");
+        assert!(rem.join("testmod-windows-x86_64.dll").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

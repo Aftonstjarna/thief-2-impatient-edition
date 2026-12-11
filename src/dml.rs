@@ -1,32 +1,105 @@
+use std::collections::HashSet;
+
 /// Normalizes source DML1 files for Thief: The Dark Project Remastered:
 /// 1. Converts line-leading `+Receptron` / `+StimSource` -> `++Receptron` / `++StimSource`.
 /// 2. On `dark.gam.dml`: ensures `#script "squirrel"` is present and removes any `ZombieTypes` `T2FZombieRegen` override so native `ZombieRegen` runs.
 /// 3. On `30_candles_dark.gam.dml`: ensures `#script "nvscript"` is present after `FINGERPRINT { ... }`.
-pub fn ensure_squirrel_directive_lines(lines: &mut Vec<String>) {
-    let has_squirrel = lines
+pub fn ensure_script_directives_lines(lines: &mut Vec<String>, modules: &[String]) {
+    let mut insert_pos = lines
         .iter()
-        .any(|l| l.trim().eq_ignore_ascii_case("#script \"squirrel\""));
-    if !has_squirrel {
-        if let Some(pos) = lines
-            .iter()
-            .position(|l| l.trim().eq_ignore_ascii_case("DML1"))
-        {
-            lines.insert(pos + 1, String::new());
-            lines.insert(pos + 2, "#script \"squirrel\"".to_string());
-        } else {
-            lines.insert(0, "#script \"squirrel\"".to_string());
+        .position(|l| l.trim().eq_ignore_ascii_case("DML1"))
+        .map_or(0, |pos| pos + 1);
+    let mut inserted_sep = false;
+
+    for module in modules {
+        let m = module.trim();
+        if m.is_empty() {
+            continue;
         }
+        let directive = format!("#script \"{}\"", m);
+        let already_present = lines
+            .iter()
+            .any(|l| l.trim().eq_ignore_ascii_case(&directive));
+        if already_present {
+            continue;
+        }
+        if insert_pos > 0 && !inserted_sep {
+            let need_blank = lines
+                .get(insert_pos)
+                .is_none_or(|next| !next.trim().is_empty());
+            if need_blank {
+                lines.insert(insert_pos, String::new());
+                insert_pos += 1;
+            }
+            inserted_sep = true;
+        }
+        lines.insert(insert_pos, directive);
+        insert_pos += 1;
     }
 }
 
-pub fn ensure_squirrel_directive(raw: &[u8]) -> Vec<u8> {
+pub fn ensure_script_directives(raw: &[u8], modules: &[String]) -> Vec<u8> {
     let text = String::from_utf8_lossy(raw);
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    ensure_squirrel_directive_lines(&mut lines);
+    ensure_script_directives_lines(&mut lines, modules);
     let mut out = lines.join(eol);
     out.push_str(eol);
     out.into_bytes()
+}
+
+pub fn ensure_squirrel_directive_lines(lines: &mut Vec<String>) {
+    ensure_script_directives_lines(lines, &["squirrel".to_string()]);
+}
+
+#[allow(dead_code)]
+pub fn ensure_squirrel_directive(raw: &[u8]) -> Vec<u8> {
+    ensure_script_directives(raw, &["squirrel".to_string()])
+}
+
+/// Extracts `#script "<name>"` module names from unfingerprinted DML patches.
+///
+/// Fingerprinted patches (containing `FINGERPRINT` or `!FINGERPRINT`) keep their
+/// `#script` directives in `Thief1Remastered.exe` `dbmods` loading, so this returns
+/// an empty list for them.
+pub fn extract_unfingerprinted_dbmod_scripts(raw: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(raw);
+    let mut modules = Vec::new();
+    let mut seen = HashSet::new();
+
+    for line in text.lines() {
+        let code = line.split("//").next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        let low = code.to_ascii_lowercase();
+        if let Some(rest) = low
+            .strip_prefix("fingerprint")
+            .or_else(|| low.strip_prefix("!fingerprint"))
+        {
+            if rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.starts_with('{')
+            {
+                return Vec::new();
+            }
+        }
+        if let Some(after) = low.strip_prefix("#script") {
+            if after.starts_with(char::is_whitespace) {
+                let orig_after = code["#script".len()..].trim();
+                if let Some(stripped) = orig_after.strip_prefix('"') {
+                    if let Some(end_q) = stripped.find('"') {
+                        let name = stripped[..end_q].trim();
+                        if !name.is_empty() && seen.insert(name.to_ascii_lowercase()) {
+                            modules.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    modules
 }
 
 pub fn patch_dml_content(rel_path_lower: &str, raw: &[u8]) -> Vec<u8> {
@@ -141,5 +214,35 @@ mod tests {
         assert!(patched.contains("\t++StimSource -1 \"FireStim\""));
         let sq = String::from_utf8(ensure_squirrel_directive(patched.as_bytes())).unwrap();
         assert!(sq.contains("#script \"squirrel\""));
+    }
+
+    #[test]
+    fn test_ensure_script_directives_and_extract_unfingerprinted() {
+        let raw = b"DML1\n\n#script \"squirrel\"\nObjProp 1 \"Scripts\"\n{\n}\n";
+        let mods = vec![
+            "squirrel".to_string(),
+            "testmod".to_string(),
+            "TESTMOD".to_string(),
+        ];
+        let once = ensure_script_directives(raw, &mods);
+        let once_str = String::from_utf8(once.clone()).unwrap();
+        assert_eq!(once_str.matches("#script \"squirrel\"").count(), 1);
+        assert_eq!(once_str.matches("#script \"testmod\"").count(), 1);
+        assert!(!once_str.contains("TESTMOD"));
+
+        let twice = String::from_utf8(ensure_script_directives(&once, &mods)).unwrap();
+        assert_eq!(once_str, twice);
+
+        let unfingerprinted = b"DML1\n// comment\n#script \"testmod\"\n#script \"squirrel\"\n";
+        assert_eq!(
+            extract_unfingerprinted_dbmod_scripts(unfingerprinted),
+            vec!["testmod".to_string(), "squirrel".to_string()]
+        );
+
+        let fingerprinted = b"DML1\nFINGERPRINT\n{\n\tOBJ_HIST\n}\n#script \"nvscript\"\n";
+        assert!(extract_unfingerprinted_dbmod_scripts(fingerprinted).is_empty());
+
+        let neg_fingerprinted = b"DML1\n!FINGERPRINT\n{\n}\n#script \"nvscript\"\n";
+        assert!(extract_unfingerprinted_dbmod_scripts(neg_fingerprinted).is_empty());
     }
 }
