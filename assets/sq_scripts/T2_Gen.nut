@@ -2721,3 +2721,62 @@ class T2TrigQVar extends SqRootScript
         FireIfNeeded(res[1]);
     }
 }
+
+// ============================================================================
+// F. Thief II / FM Compatibility Helpers
+// ============================================================================
+
+// Stock Thief II Creature archetype debug script (no-op in normal gameplay).
+class AICheatScript extends SqRootScript {}
+
+// Legacy room-brush placeholder; room-entry objectives are handled natively by VictoryChecker.
+class WelcomeRoom extends SqRootScript {}
+
+// Forces a world-frob on ControlDevice-linked targets (or self if unlinked) when turned on.
+class TrapFrobber extends SqRootScript
+{
+    function FrobTarget(oid)
+    {
+        if (!Object.Exists(oid))
+            return;
+        try {
+            local r = ActReact.GetReactionNamed("frob_obj");
+            if (r != 0)
+            {
+                ActReact.React(r, 1.0, oid, 0);
+                return;
+            }
+        } catch (e) {}
+
+        if (Property.Possessed(oid, "Book"))
+        {
+            local book = Property.Get(oid, "Book");
+            local art = Property.Possessed(oid, "BookArt") ? Property.Get(oid, "BookArt") : "parch";
+            if (book != null && book != "")
+            {
+                try { DarkUI.ReadBook(book, art); return; } catch (e2) {}
+            }
+        }
+        PostMessage(oid, "FrobWorldEnd");
+    }
+
+    function HandleTrigger(isOn)
+    {
+        local eff = T2EvalTrapState(this, isOn, "T2TrapFrobberFired");
+        if (eff != true)
+            return;
+        local links = Link.GetAll("ControlDevice", self);
+        if (links != null && links.len() > 0)
+        {
+            foreach (l in links)
+                FrobTarget(LinkDest(l));
+        }
+        else
+        {
+            FrobTarget(self);
+        }
+    }
+
+    function OnTurnOn() { HandleTrigger(true); }
+    function OnTurnOff() { HandleTrigger(false); }
+}

@@ -19,6 +19,7 @@ pub enum ScriptSupport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KnownScriptPack {
     TnhScriptSquirrel,
+    TnhScriptLegacy,
     PublicScripts,
 }
 
@@ -26,6 +27,7 @@ impl KnownScriptPack {
     pub fn display_name(self) -> &'static str {
         match self {
             KnownScriptPack::TnhScriptSquirrel => "tnhScript 3 (Squirrel)",
+            KnownScriptPack::TnhScriptLegacy => "tnhScript 2.x (C++ / unported)",
             KnownScriptPack::PublicScripts => "PublicScripts (C++ / native DLL)",
         }
     }
@@ -35,12 +37,55 @@ impl KnownScriptPack {
             KnownScriptPack::TnhScriptSquirrel => {
                 "Download Squirrel scripts from github.com/whoopdedo/tnhscript (GPLv3) and pass --script-pack <PATH>"
             }
+            KnownScriptPack::TnhScriptLegacy => {
+                "Unported tnhScript 2.x C++ script; requires a 64-bit native DLL port or Squirrel replacement passed via --script-pack <PATH>"
+            }
             KnownScriptPack::PublicScripts => {
                 "Provide a 64-bit PublicScripts DLL built from github.com/whoopdedo/publicscripts (GPLv2+) and pass --script-pack <PATH> --install-script-dlls"
             }
         }
     }
 }
+
+const TNH_SCRIPT_LEGACY_CLASSES: &[&str] = &[
+    "CustomScript",
+    "TrigFrobber",
+    "TrapCampaignQVar",
+    "TrapKillEvents",
+    "TrapThreshold",
+    "TrapRandomTimer",
+    "TrapRelayRepeat",
+    "TrapDisarmPlayer",
+    "ObjFrobInert",
+    "DoorFrobInert",
+    "GrabFrobInert",
+    "TweqFrobInert",
+    "TrapFrobInert",
+    "UnlinkOnContained",
+    "TimedGrenade",
+    "LockHelper",
+    "KeyHelper",
+    "PickHelper",
+    "TrapSiblingRelay",
+    "TrigContact",
+    "TrapText",
+    "FocusPlaque",
+    "ContainerPhysics",
+    "RandomPatrolPath",
+    "RandomStartingPoint",
+    "TrigDoorOpening",
+    "InvCarryOver",
+    "InvLoadUp",
+    "GenericPotion",
+    "InventoryMetaprop",
+    "TrapContainer",
+    "TrapDispenser",
+    "TrigPurchase",
+    "SimpleGun",
+    "TurnAtWaypoints",
+    "VisibleRelay",
+    "Reset",
+];
 
 const TNH_SCRIPT_SQUIRREL_CLASSES: &[&str] = &[
     "tnhRootScript",
@@ -172,6 +217,12 @@ pub fn identify_known_pack(script_name: &str) -> Option<KnownScriptPack> {
         .any(|c| c.eq_ignore_ascii_case(script_name))
     {
         return Some(KnownScriptPack::TnhScriptSquirrel);
+    }
+    if TNH_SCRIPT_LEGACY_CLASSES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(script_name))
+    {
+        return Some(KnownScriptPack::TnhScriptLegacy);
     }
     if PUBLIC_SCRIPTS_CLASSES
         .iter()
@@ -751,6 +802,9 @@ mod tests {
         assert_eq!(cat.classify_script("CustomTrap"), ScriptSupport::FmSquirrel);
         assert_eq!(cat.classify_script("TrapRelay"), ScriptSupport::T2Squirrel);
         assert_eq!(cat.classify_script("Phantom"), ScriptSupport::T2Squirrel);
+        assert_eq!(cat.classify_script("AICheatScript"), ScriptSupport::T2Squirrel);
+        assert_eq!(cat.classify_script("WelcomeRoom"), ScriptSupport::T2Squirrel);
+        assert_eq!(cat.classify_script("TrapFrobber"), ScriptSupport::T2Squirrel);
         assert_eq!(cat.classify_script("UnknownModTrap"), ScriptSupport::Missing);
         assert_eq!(cat.classify_module("tnhScript"), ModuleSupport::Unsupported32Bit);
         assert_eq!(cat.classify_module("miss16.osm"), ModuleSupport::T2SquirrelEmulated);
@@ -765,6 +819,14 @@ mod tests {
         assert_eq!(
             identify_known_pack("SqDoor"),
             Some(KnownScriptPack::TnhScriptSquirrel)
+        );
+        assert_eq!(
+            identify_known_pack("TrapKillEvents"),
+            Some(KnownScriptPack::TnhScriptLegacy)
+        );
+        assert_eq!(
+            identify_known_pack("LockHelper"),
+            Some(KnownScriptPack::TnhScriptLegacy)
         );
         assert_eq!(
             identify_known_pack("TrapMetaProp"),

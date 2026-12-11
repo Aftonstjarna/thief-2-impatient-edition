@@ -637,6 +637,15 @@ fn parse_fm_gams(
     gams
 }
 
+fn normalize_module_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".osm") {
+        trimmed[..trimmed.len() - 4].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn scan_fm(
     fm_path: &Path,
     remaster_dir: Option<&Path>,
@@ -671,9 +680,12 @@ pub fn scan_fm(
         let gam_db = gams.get(&gam_name).or_else(|| gams.get("dark.gam"));
 
         for mname in &mis_db.scr_modules {
-            seen_modules
-                .entry(mname.to_ascii_lowercase())
-                .or_insert_with(|| mname.clone());
+            let norm = normalize_module_name(mname);
+            if !norm.is_empty() {
+                seen_modules
+                    .entry(norm.to_ascii_lowercase())
+                    .or_insert(norm);
+            }
         }
         for (sname, cnt) in collect_mission_scripts(gam_db, &mis_db) {
             *script_counts.entry(sname).or_insert(0) += cnt;
@@ -693,14 +705,16 @@ pub fn scan_fm(
         .cloned()
         .collect();
     for osm in &bundled_osms {
-        let stem = Path::new(osm)
+        let raw_stem = Path::new(osm)
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or(osm)
-            .to_string();
-        seen_modules
-            .entry(stem.to_ascii_lowercase())
-            .or_insert(stem);
+            .unwrap_or(osm);
+        let norm = normalize_module_name(raw_stem);
+        if !norm.is_empty() {
+            seen_modules
+                .entry(norm.to_ascii_lowercase())
+                .or_insert(norm);
+        }
     }
 
     let modules: Vec<(String, ModuleSupport)> = seen_modules
@@ -800,7 +814,12 @@ fn apply_fm_overlay(
     let mut fm_cfg_text = None;
 
     for (low, item) in fm_entries {
-        if low.ends_with(".osm") || is_authoring_junk(&low) {
+        if low.ends_with(".osm")
+            || low.ends_with(".dlx")
+            || low.ends_with(".osl")
+            || low == "user.cfg"
+            || is_authoring_junk(&low)
+        {
             continue;
         }
         if low == "fm.cfg" {
@@ -1510,6 +1529,12 @@ mod tests {
             zw.write_all(b"class FmInitScript extends SqRootScript {}\n").unwrap();
             zw.start_file("cool_fm/miss20.mis.dml", opts).unwrap();
             zw.write_all(b"DML1\r\n+Receptron 1 \"FireStim\"\r\n{\r\n}\r\n").unwrap();
+            zw.start_file("cool_fm/darkhooks.dlx", opts).unwrap();
+            zw.write_all(b"MZ").unwrap();
+            zw.start_file("cool_fm/dh2.osl", opts).unwrap();
+            zw.write_all(b"MZ").unwrap();
+            zw.start_file("cool_fm/USER.CFG", opts).unwrap();
+            zw.write_all(b"edit_screen_size 800,600\n").unwrap();
             zw.finish().unwrap();
         }
 
@@ -1551,6 +1576,35 @@ mod tests {
         assert!(names.contains(&"dbmods/miss20.mis/92_fix_trapflags.dml".to_string()));
         assert!(names.contains(&"dbmods/miss20.mis/90_fix_diffdestr.dml".to_string()));
         assert!(names.contains(&"menu/miss/miss20.png".to_string()));
+        assert!(!names.iter().any(|n| {
+            matches!(
+                n.to_ascii_lowercase().as_str(),
+                "darkhooks.dlx" | "dh2.osl" | "user.cfg"
+            )
+        }));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_scan_deduplicates_osm_module_suffix() {
+        let tmp = std::env::temp_dir().join("t2_fm_dedup_mod_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut mod_slot = vec![0u8; 128];
+        mod_slot[..12].copy_from_slice(b"nvscript.osm");
+        let mis_bytes = build_minimal_db(&[("ScrModules", &mod_slot)]);
+        fs::write(tmp.join("miss20.mis"), &mis_bytes).unwrap();
+        fs::write(tmp.join("NVScript.osm"), b"MZ").unwrap();
+
+        let rep = scan_fm(&tmp, None, &[]).unwrap();
+        let nv_count = rep
+            .modules
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("nvscript"))
+            .count();
+        assert_eq!(nv_count, 1);
 
         let _ = fs::remove_dir_all(&tmp);
     }
