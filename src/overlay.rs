@@ -99,4 +99,27 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_trap_metaprop_uses_case_insensitive_scriptparams() {
+        let fixes = OVERLAY_SCRIPTS
+            .iter()
+            .find(|s| s.kpf_path == "sq_scripts/T2_Fixes.nut")
+            .expect("T2_Fixes.nut present");
+        let txt = std::str::from_utf8(fixes.bytes).expect("valid UTF-8");
+        let body_start = txt
+            .find("class TrapMetaProp")
+            .expect("TrapMetaProp class present");
+        let body_end = txt[body_start..]
+            .find("T2_CARRY_ITEMS")
+            .map(|rel| body_start + rel)
+            .unwrap_or(txt.len());
+        let trap_body = &txt[body_start..body_end];
+
+        assert!(!trap_body.contains("d[0] == 's'"));
+        assert!(!trap_body.contains("op != 'a'"));
+        assert!(trap_body.contains("d.slice(0, 1).tolower() == \"s\""));
+        assert!(trap_body.contains("d.slice(0, 1).tolower()"));
+        assert!(trap_body.contains("op != \"a\" && op != \"r\""));
+    }
 }

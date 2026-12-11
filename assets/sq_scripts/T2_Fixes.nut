@@ -182,24 +182,30 @@ class TrapMetaProp extends SqRootScript
         foreach (l in Link.GetAll("ScriptParams", self))
         {
             local d = LinkTools.LinkGetData(l, "");
-            if (typeof(d) == "string" && d.len() > 1 && d[0] == 's')
-                tagMap[d.slice(1)] <- LinkDest(l);
+            if (typeof(d) != "string")
+                continue;
+            d = strip(d);
+            if (d.len() > 1 && d.slice(0, 1).tolower() == "s")
+                tagMap[d.slice(1).tolower()] <- LinkDest(l);
         }
 
         foreach (l in Link.GetAll("ScriptParams", self))
         {
             local d = LinkTools.LinkGetData(l, "");
-            if (typeof(d) != "string" || d.len() < 2)
+            if (typeof(d) != "string")
                 continue;
-            local op = d[0];
-            if (op != 'a' && op != 'r')
+            d = strip(d);
+            if (d.len() < 2)
+                continue;
+            local op = d.slice(0, 1).tolower();
+            if (op != "a" && op != "r")
                 continue;
 
             local mp = 0;
             local spec = d.slice(1);
             if (spec.len() >= 2 && spec[0] == '@')
             {
-                local key = spec.slice(1);
+                local key = spec.slice(1).tolower();
                 if (key in tagMap)
                     mp = tagMap[key];
             }
@@ -212,7 +218,7 @@ class TrapMetaProp extends SqRootScript
             if (mp == 0 || !Object.Exists(mp) || !Object.Exists(dst))
                 continue;
 
-            local doAdd = (op == 'a') ? eff : !eff;
+            local doAdd = (op == "a") ? eff : !eff;
             if (doAdd)
             {
                 if (!Object.HasMetaProperty(dst, mp))
