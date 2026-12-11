@@ -373,6 +373,30 @@ impl RemasterCatalogs {
             mods_thiefee: load_kpf_catalog(find_ci_path(remaster_dir, &["mods", "thiefee.kpf"])),
         }
     }
+
+    pub(crate) fn contains_any(&self, low: &str) -> bool {
+        self.thief.contains_key(low)
+            || self.thiefee.contains_key(low)
+            || self.mods_thiefee.contains_key(low)
+    }
+
+    pub(crate) fn snd_paths_by_basename(&self) -> HashMap<String, Vec<String>> {
+        let mut by_bn: HashMap<String, Vec<String>> = HashMap::new();
+        for map in [&self.thief, &self.thiefee, &self.mods_thiefee] {
+            for k in map.keys() {
+                if k.starts_with("snd/") && (k.ends_with(".wav") || k.ends_with(".ogg")) {
+                    if let Some(bn) = k.rsplit('/').next() {
+                        by_bn.entry(bn.to_string()).or_default().push(k.clone());
+                    }
+                }
+            }
+        }
+        for paths in by_bn.values_mut() {
+            paths.sort();
+            paths.dedup();
+        }
+        by_bn
+    }
 }
 
 pub(crate) fn stage_memory(
@@ -476,18 +500,22 @@ fn drop_tier1_font(
     low.ends_with(".fon") && cats.thiefee.contains_key(low)
 }
 
-fn drop_tier1_ui_str(
-    low: &str,
-    _src: &SourceEntry,
-    cats: &RemasterCatalogs,
-    _opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
-) -> bool {
+pub(crate) fn is_protected_remaster_ui_str(low: &str, cats: &RemasterCatalogs) -> bool {
     low.starts_with("intrface/")
         && low.ends_with(".str")
         && !low.contains("/miss")
         && low != "intrface/english/debrief.str"
         && low != "intrface/english/loadout.str"
         && cats.thiefee.contains_key(low)
+}
+
+fn drop_tier1_ui_str(
+    low: &str,
+    _src: &SourceEntry,
+    cats: &RemasterCatalogs,
+    _opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> bool {
+    is_protected_remaster_ui_str(low, cats)
 }
 
 fn drop_tier1_book_layout(

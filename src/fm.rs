@@ -1,7 +1,8 @@
 use crate::builder::{
-    crf_prefix, extract_logo_pcx, filter_and_transform_entries, is_authoring_junk, stage_disk,
-    stage_memory, stage_t2_shared_base, stage_t2fix_layers, write_and_verify_kpf, BuildOptions,
-    RemasterCatalogs, SourceEntry, StagedEntry, VerificationReport,
+    crf_prefix, extract_logo_pcx, filter_and_transform_entries, is_authoring_junk,
+    is_protected_remaster_ui_str, stage_disk, stage_memory, stage_t2_shared_base, stage_t2fix_layers,
+    write_and_verify_kpf, BuildOptions, RemasterCatalogs, SourceEntry, StagedEntry,
+    VerificationReport,
 };
 use crate::darkdb::{
     collect_mission_scripts, generate_diff_fix_dml, generate_fm_diff_fix_nut,
@@ -812,14 +813,165 @@ struct FmOverlayResult {
     fm_cfg_text: Option<String>,
 }
 
+const LANG_SUBDIRS: &[&str] = &[
+    "english", "french", "german", "italian", "spanish", "russian", "polish", "czech", "japanese",
+    "chinese",
+];
+
+fn is_snd_audio_path(low: &str) -> bool {
+    low.starts_with("snd/") && (low.ends_with(".wav") || low.ends_with(".ogg"))
+}
+
+fn split_lang_path(low: &str) -> Option<(&str, &str, &str)> {
+    let (parent, file) = low.rsplit_once('/')?;
+    let (dir, lang) = parent.rsplit_once('/')?;
+    if LANG_SUBDIRS.contains(&lang) {
+        Some((dir, lang, file))
+    } else {
+        None
+    }
+}
+
+fn collect_fm_snd_by_basename(fm_staged_keys: &HashSet<String>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for low in fm_staged_keys {
+        if is_snd_audio_path(low) {
+            if let Some(bn) = low.rsplit('/').next() {
+                map.entry(bn.to_string()).or_insert_with(|| low.clone());
+            }
+        }
+    }
+    map
+}
+
+fn remove_shadowed_base_entries(
+    fm_staged_keys: &HashSet<String>,
+    fm_snd_by_basename: &BTreeMap<String, String>,
+    filtered: &mut BTreeMap<String, StagedEntry>,
+) {
+    let mut remove_keys: HashSet<String> = HashSet::new();
+
+    for low in fm_staged_keys {
+        if let Some((dir, _lang, file)) = split_lang_path(low) {
+            let neutral = format!("{}/{}", dir, file);
+            if filtered.contains_key(&neutral) && !fm_staged_keys.contains(&neutral) {
+                remove_keys.insert(neutral);
+            }
+            for &other_lang in LANG_SUBDIRS {
+                let other = format!("{}/{}/{}", dir, other_lang, file);
+                if filtered.contains_key(&other) && !fm_staged_keys.contains(&other) {
+                    remove_keys.insert(other);
+                }
+            }
+        } else if let Some((dir, file)) = low.rsplit_once('/') {
+            for &lang in LANG_SUBDIRS {
+                let lang_key = format!("{}/{}/{}", dir, lang, file);
+                if filtered.contains_key(&lang_key) && !fm_staged_keys.contains(&lang_key) {
+                    remove_keys.insert(lang_key);
+                }
+            }
+        }
+    }
+
+    for k in filtered.keys() {
+        if !fm_staged_keys.contains(k) && is_snd_audio_path(k) {
+            if let Some(bn) = k.rsplit('/').next() {
+                if fm_snd_by_basename.contains_key(bn) {
+                    remove_keys.insert(k.clone());
+                }
+            }
+        }
+    }
+
+    for k in &remove_keys {
+        filtered.remove(k);
+    }
+}
+
+fn mirror_remaster_overrides(
+    fm_staged_keys: &HashSet<String>,
+    fm_snd_by_basename: &BTreeMap<String, String>,
+    filtered: &mut BTreeMap<String, StagedEntry>,
+    cats: &RemasterCatalogs,
+    opts: &BuildOptions,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> Result<(), String> {
+    let mut mirrors: BTreeMap<String, String> = BTreeMap::new();
+    for low in fm_staged_keys {
+        if split_lang_path(low).is_some() {
+            continue;
+        }
+        let Some((dir, file)) = low.rsplit_once('/') else {
+            continue;
+        };
+        for &lang in LANG_SUBDIRS {
+            let lang_key = format!("{}/{}/{}", dir, lang, file);
+            if !fm_staged_keys.contains(&lang_key)
+                && cats.contains_any(&lang_key)
+                && !(opts.unshadow_tier1 && is_protected_remaster_ui_str(&lang_key, cats))
+            {
+                mirrors.entry(lang_key).or_insert_with(|| low.clone());
+            }
+        }
+    }
+
+    let cats_snd = cats.snd_paths_by_basename();
+    for (bn, fm_key) in fm_snd_by_basename {
+        let Some(cat_paths) = cats_snd.get(bn) else {
+            continue;
+        };
+        for cat_path in cat_paths {
+            if !fm_staged_keys.contains(cat_path) && !filtered.contains_key(cat_path) {
+                mirrors
+                    .entry(cat_path.clone())
+                    .or_insert_with(|| fm_key.clone());
+            }
+        }
+    }
+
+    for (target_key, src_key) in mirrors {
+        if filtered.contains_key(&target_key) {
+            continue;
+        }
+        if let Some(entry) = filtered.get(&src_key) {
+            let bytes = entry.src.read_bytes(opened_zips)?;
+            stage_memory(filtered, target_key, bytes);
+        }
+    }
+
+    Ok(())
+}
+
+fn unshadow_fm_entries(
+    fm_staged_keys: &HashSet<String>,
+    filtered: &mut BTreeMap<String, StagedEntry>,
+    cats: &RemasterCatalogs,
+    opts: &BuildOptions,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> Result<(), String> {
+    let fm_snd_by_basename = collect_fm_snd_by_basename(fm_staged_keys);
+    remove_shadowed_base_entries(fm_staged_keys, &fm_snd_by_basename, filtered);
+    mirror_remaster_overrides(
+        fm_staged_keys,
+        &fm_snd_by_basename,
+        filtered,
+        cats,
+        opts,
+        opened_zips,
+    )
+}
+
 fn apply_fm_overlay(
     fm_entries: BTreeMap<String, StagedEntry>,
     filtered: &mut BTreeMap<String, StagedEntry>,
+    cats: &RemasterCatalogs,
+    opts: &BuildOptions,
     opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
 ) -> Result<FmOverlayResult, String> {
     let mut avi_entries = Vec::new();
     let mut fm_logo_pcx = extract_logo_pcx(&fm_entries, opened_zips);
     let mut fm_cfg_text = None;
+    let mut fm_staged_keys = HashSet::new();
 
     for (low, item) in fm_entries {
         if low.ends_with(".osm")
@@ -839,18 +991,21 @@ fn apply_fm_overlay(
         if low == "sq_scripts/init.nut" {
             let bytes = item.src.read_bytes(opened_zips)?;
             stage_memory(filtered, "sq_scripts/fm_init.nut", bytes);
+            fm_staged_keys.insert("sq_scripts/fm_init.nut".to_string());
             continue;
         }
         if low.ends_with(".dds") {
             let raw = item.src.read_bytes(opened_zips)?;
             let png = dds_to_png(&raw)?;
             let new_canon = format!("{}.png", &item.canon_path[..item.canon_path.len() - 4]);
+            fm_staged_keys.insert(new_canon.to_ascii_lowercase());
             stage_memory(filtered, new_canon, png);
             continue;
         }
         if low.ends_with(".dml") {
             let raw = item.src.read_bytes(opened_zips)?;
             let patched = patch_dml_content(&low, &raw);
+            fm_staged_keys.insert(item.canon_path.to_ascii_lowercase());
             stage_memory(filtered, item.canon_path, patched);
             continue;
         }
@@ -861,8 +1016,11 @@ fn apply_fm_overlay(
         if fm_logo_pcx.is_none() && low == "intrface/main_1.pcx" {
             fm_logo_pcx = item.src.read_bytes(opened_zips).ok();
         }
+        fm_staged_keys.insert(low.clone());
         filtered.insert(low, item);
     }
+
+    unshadow_fm_entries(&fm_staged_keys, filtered, cats, opts, opened_zips)?;
 
     Ok(FmOverlayResult {
         avi_entries,
@@ -1136,7 +1294,13 @@ pub fn build_fm_kpf<F: FnMut(f32, &str) + Send>(
         avi_entries,
         fm_logo_pcx,
         fm_cfg_text,
-    } = apply_fm_overlay(fm_entries, &mut filtered, &mut opened_zips)?;
+    } = apply_fm_overlay(
+        fm_entries,
+        &mut filtered,
+        &cats,
+        &cfg.options,
+        &mut opened_zips,
+    )?;
     stage_external_pack_nuts(&packs, &mut filtered);
 
     let work_tmp_dir = cfg
@@ -1829,6 +1993,116 @@ mod tests {
         assert_eq!(outcome.failed.len(), 1);
         assert!(rem.join("fms/same_title.kpf").exists());
         assert!(rem.join("fms/same_title_2.kpf").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_fm_unshadows_base_language_subdirs_and_snd_basenames() {
+        let tmp = std::env::temp_dir().join("t2_fm_unshadow_lang_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let t2 = tmp.join("t2");
+        let rem = tmp.join("remaster");
+        let fm_dir = tmp.join("fm_src");
+        fs::create_dir_all(t2.join("RES")).unwrap();
+        fs::create_dir_all(rem.join("fms")).unwrap();
+        fs::create_dir_all(fm_dir.join("snd/Mech4")).unwrap();
+        fs::create_dir_all(fm_dir.join("snd/Karras")).unwrap();
+        fs::create_dir_all(fm_dir.join("snd/Garrett")).unwrap();
+        fs::create_dir_all(fm_dir.join("intrface")).unwrap();
+
+        fs::write(t2.join("dark.gam"), build_minimal_db(&[])).unwrap();
+        fs::write(t2.join("miss1.mis"), build_minimal_db(&[])).unwrap();
+
+        {
+            let mut zw = ZipWriter::new(File::create(t2.join("RES/snd.crf")).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("Mech4/english/mc41104B.wav", opts).unwrap();
+            zw.write_all(b"BASE_ANGELWATCH").unwrap();
+            zw.start_file("Garrett/english/gar0101.wav", opts).unwrap();
+            zw.write_all(b"BASE_GAR0101").unwrap();
+            zw.finish().unwrap();
+        }
+        {
+            let mut zw = ZipWriter::new(File::create(t2.join("RES/intrface.crf")).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("english/DEBRIEF.STR", opts).unwrap();
+            zw.write_all(b"BASE_DEBRIEF").unwrap();
+            zw.finish().unwrap();
+        }
+
+        {
+            let mut zw = ZipWriter::new(File::create(rem.join("thief.kpf")).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("snd/garrett/english/garbrea1.wav", opts).unwrap();
+            zw.write_all(b"T1_GARBREA1").unwrap();
+            zw.start_file("intrface/english/debrief.str", opts).unwrap();
+            zw.write_all(b"T1_DEBRIEF").unwrap();
+            zw.finish().unwrap();
+        }
+        {
+            let mut zw = ZipWriter::new(File::create(rem.join("thiefee.kpf")).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("intrface/english/newgame.str", opts).unwrap();
+            zw.write_all(b"EE_NEWGAME").unwrap();
+            zw.finish().unwrap();
+        }
+        fs::write(rem.join("Thief1Remastered.exe"), b"MZ").unwrap();
+
+        fs::write(fm_dir.join("miss20.mis"), build_minimal_db(&[])).unwrap();
+        fs::write(fm_dir.join("snd/Mech4/mc41104B.wav"), b"FM_MC41104B").unwrap();
+        fs::write(fm_dir.join("snd/Karras/gar0101.wav"), b"FM_KARRAS_GAR0101").unwrap();
+        fs::write(fm_dir.join("snd/Garrett/GARBREA1.WAV"), b"FM_GARBREA1").unwrap();
+        fs::write(fm_dir.join("intrface/debrief.str"), b"FM_DEBRIEF").unwrap();
+        fs::write(fm_dir.join("intrface/newgame.str"), b"FM_NEWGAME").unwrap();
+
+        let out_kpf = rem.join("fms/unshadow_test.kpf");
+        let cfg = FmBuildConfig {
+            fm_path: fm_dir,
+            t2_dir: t2,
+            remaster_dir: rem,
+            output_kpf: out_kpf.clone(),
+            ffmpeg_path: None,
+            options: BuildOptions {
+                skip_movies: true,
+                ..BuildOptions::default()
+            },
+            script_packs: Vec::new(),
+            install_script_dlls: false,
+            auto_download_tnhscript: false,
+        };
+        let (_rep, ver) = build_fm_kpf(&cfg, |_, _| {}).expect("build_fm_kpf");
+        assert!(ver.is_ok());
+
+        let za = ZipArchive::new(File::open(&out_kpf).unwrap()).unwrap();
+        let has_entry_ci = |zip: &ZipArchive<File>, target_low: &str| -> bool {
+            (0..zip.len()).any(|i| {
+                zip.name_for_index(i)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target_low))
+            })
+        };
+        assert!(!has_entry_ci(&za, "snd/mech4/english/mc41104b.wav"));
+        assert!(!has_entry_ci(&za, "snd/garrett/english/gar0101.wav"));
+        assert!(!has_entry_ci(&za, "intrface/english/newgame.str"));
+
+        let mut za = za;
+
+        let read_entry = |zip: &mut ZipArchive<File>, target_low: &str| -> Vec<u8> {
+            for i in 0..zip.len() {
+                let mut e = zip.by_index(i).unwrap();
+                if e.name().eq_ignore_ascii_case(target_low) {
+                    let mut buf = Vec::new();
+                    std::io::Read::read_to_end(&mut e, &mut buf).unwrap();
+                    return buf;
+                }
+            }
+            panic!("missing entry {}", target_low);
+        };
+
+        assert_eq!(read_entry(&mut za, "snd/mech4/mc41104b.wav"), b"FM_MC41104B");
+        assert_eq!(read_entry(&mut za, "snd/karras/gar0101.wav"), b"FM_KARRAS_GAR0101");
+        assert_eq!(read_entry(&mut za, "snd/garrett/english/garbrea1.wav"), b"FM_GARBREA1");
+        assert_eq!(read_entry(&mut za, "intrface/english/debrief.str"), b"FM_DEBRIEF");
 
         let _ = fs::remove_dir_all(&tmp);
     }

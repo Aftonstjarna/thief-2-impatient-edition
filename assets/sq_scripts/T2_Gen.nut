@@ -112,6 +112,46 @@ function T2GetDifficulty()
     return d;
 }
 
+class T2StdTrap extends SqRootScript
+{
+    function ApplyTrapInput(isOn)
+    {
+        if (Locked.IsLocked(self))
+            return;
+
+        local flags = Property.Possessed(self, "TrapFlags") ? Property.Get(self, "TrapFlags").tointeger() : 0;
+        if (isOn && (flags & 4) != 0)
+            return;
+        if (!isOn && (flags & 8) != 0)
+            return;
+
+        local eff = ((flags & 2) != 0) ? !isOn : isOn;
+        Trigger(eff);
+
+        if ((flags & 1) != 0)
+            Property.SetSimple(self, "Locked", true);
+    }
+
+    function HandleTrapMsg(isOn)
+    {
+        if (message().from == self)
+            return;
+        ApplyTrapInput(isOn);
+    }
+
+    function OnTurnOn() { HandleTrapMsg(true); }
+    function OnTurnOff() { HandleTrapMsg(false); }
+
+    function OnTimer()
+    {
+        local nm = message().name;
+        if (nm == "TurnOn" || nm == "TurnOff")
+            ApplyTrapInput(nm == "TurnOn");
+    }
+
+    function Trigger(isOn) {}
+}
+
 // ============================================================================
 // A. Player Tools & Potions
 // ============================================================================
@@ -2377,46 +2417,6 @@ class LastMissionLoot extends SqRootScript
     }
 }
 
-class T2StdTrap extends SqRootScript
-{
-    function ApplyTrapInput(isOn)
-    {
-        if (Locked.IsLocked(self))
-            return;
-
-        local flags = Property.Possessed(self, "TrapFlags") ? Property.Get(self, "TrapFlags").tointeger() : 0;
-        if (isOn && (flags & 4) != 0)
-            return;
-        if (!isOn && (flags & 8) != 0)
-            return;
-
-        local eff = ((flags & 2) != 0) ? !isOn : isOn;
-        Trigger(eff);
-
-        if ((flags & 1) != 0)
-            Property.SetSimple(self, "Locked", true);
-    }
-
-    function HandleTrapMsg(isOn)
-    {
-        if (message().from == self)
-            return;
-        ApplyTrapInput(isOn);
-    }
-
-    function OnTurnOn() { HandleTrapMsg(true); }
-    function OnTurnOff() { HandleTrapMsg(false); }
-
-    function OnTimer()
-    {
-        local nm = message().name;
-        if (nm == "TurnOn" || nm == "TurnOff")
-            ApplyTrapInput(nm == "TurnOn");
-    }
-
-    function Trigger(isOn) {}
-}
-
 class T2TrapRelay extends T2StdTrap
 {
     function Trigger(isOn)
@@ -2729,8 +2729,29 @@ class T2TrigQVar extends SqRootScript
 // Stock Thief II Creature archetype debug script (no-op in normal gameplay).
 class AICheatScript extends SqRootScript {}
 
-// Legacy room-brush placeholder; room-entry objectives are handled natively by VictoryChecker.
-class WelcomeRoom extends SqRootScript {}
+// Room-brush script that notifies the player on entry and exit.
+class WelcomeRoom extends SqRootScript
+{
+    function OnPlayerRoomEnter()
+    {
+        local p = 0;
+        try { p = message().MoveObjId; } catch (e) {}
+        if (p == 0 || !Object.Exists(p))
+            p = T2FindPlayer();
+        if (p != 0 && Object.Exists(p))
+            PostMessage(p, "Welcome");
+    }
+
+    function OnPlayerRoomExit()
+    {
+        local p = 0;
+        try { p = message().MoveObjId; } catch (e) {}
+        if (p == 0 || !Object.Exists(p))
+            p = T2FindPlayer();
+        if (p != 0 && Object.Exists(p))
+            PostMessage(p, "Farewell");
+    }
+}
 
 // Forces a world-frob on ControlDevice-linked targets (or self if unlinked) when turned on.
 class TrapFrobber extends SqRootScript

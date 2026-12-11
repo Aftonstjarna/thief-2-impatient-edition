@@ -52,3 +52,51 @@ pub static OVERLAY_META: &[OverlayFile] = &[
 ];
 
 pub static STOCK_DARK_GAM_DML: &[u8] = include_bytes!("../assets/meta/stock_dark.gam.dml");
+
+#[cfg(test)]
+mod tests {
+    use super::OVERLAY_SCRIPTS;
+    use std::collections::HashSet;
+
+    #[test]
+    fn test_overlay_squirrel_class_inheritance_order() {
+        let mut defined: HashSet<String> = HashSet::from(["SqRootScript".to_string()]);
+        for script in OVERLAY_SCRIPTS {
+            let txt = std::str::from_utf8(script.bytes).expect("valid UTF-8 overlay script");
+            for (idx, line) in txt.lines().enumerate() {
+                let trimmed = line.trim_start();
+                let Some(rest) = trimmed.strip_prefix("class ") else {
+                    continue;
+                };
+                let rest = rest.trim_start();
+                let name_end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                let cls = &rest[..name_end];
+                if cls.is_empty() {
+                    continue;
+                }
+                let after_name = rest[name_end..].trim_start();
+                if let Some(after_ext) = after_name.strip_prefix("extends") {
+                    if after_ext.starts_with(char::is_whitespace) {
+                        let base_part = after_ext.trim_start();
+                        let base_end = base_part
+                            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .unwrap_or(base_part.len());
+                        let base = &base_part[..base_end];
+                        assert!(
+                            defined.contains(base),
+                            "{}:{}: class {} extends {} before {} is defined",
+                            script.kpf_path,
+                            idx + 1,
+                            cls,
+                            base,
+                            base
+                        );
+                    }
+                }
+                defined.insert(cls.to_string());
+            }
+        }
+    }
+}
