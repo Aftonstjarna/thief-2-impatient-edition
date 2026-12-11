@@ -12,7 +12,8 @@ use crate::ffmpeg::{convert_movies_parallel, extract_mission_thumbs_only, MovieJ
 use crate::imgconv::{dds_to_png, make_campaign_image_png, resize_png_to_thumb};
 use crate::overlay::{OVERLAY_MATERIALS, OVERLAY_SCRIPTS};
 use crate::scripts_catalog::{
-    identify_known_pack, ExternalScriptPacks, ModuleSupport, ScriptCatalog, ScriptSupport,
+    download_tnhscript3, identify_known_pack, ExternalScriptPacks, KnownScriptPack, ModuleSupport,
+    ScriptCatalog, ScriptSupport,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -187,6 +188,13 @@ pub struct FmBuildConfig {
     pub options: BuildOptions,
     pub script_packs: Vec<PathBuf>,
     pub install_script_dlls: bool,
+    pub auto_download_tnhscript: bool,
+}
+
+pub fn report_needs_tnhscript3(report: &FmPreflightReport) -> bool {
+    report
+        .missing_by_known_pack
+        .contains_key(KnownScriptPack::TnhScriptSquirrel.display_name())
 }
 
 fn is_ignored_fm_entry(low: &str) -> bool {
@@ -1095,11 +1103,19 @@ pub fn build_fm_kpf<F: FnMut(f32, &str) + Send>(
     mut on_progress: F,
 ) -> Result<(FmPreflightReport, VerificationReport), String> {
     on_progress(0.02, "Running FM script & asset preflight scan...");
-    let packs = ExternalScriptPacks::load(&cfg.script_packs)?;
-    let report = scan_fm(&cfg.fm_path, Some(&cfg.remaster_dir), &cfg.script_packs)?;
+    let mut effective_packs = cfg.script_packs.clone();
+    let mut report = scan_fm(&cfg.fm_path, Some(&cfg.remaster_dir), &effective_packs)?;
     if report.meta.missions.is_empty() {
         return Err(format!("No miss*.mis files found in FM {}", cfg.fm_path.display()));
     }
+    if cfg.auto_download_tnhscript && report_needs_tnhscript3(&report) {
+        let tnh_dir = download_tnhscript3(|msg| on_progress(0.05, msg))?;
+        if !effective_packs.contains(&tnh_dir) {
+            effective_packs.push(tnh_dir);
+        }
+        report = scan_fm(&cfg.fm_path, Some(&cfg.remaster_dir), &effective_packs)?;
+    }
+    let packs = ExternalScriptPacks::load(&effective_packs)?;
 
     on_progress(0.08, "Indexing Remaster archives & Thief II base assets...");
     let cats = RemasterCatalogs::load(&cfg.remaster_dir);
@@ -1331,6 +1347,7 @@ pub struct FmBatchConfig {
     pub options: BuildOptions,
     pub script_packs: Vec<PathBuf>,
     pub install_script_dlls: bool,
+    pub auto_download_tnhscript: bool,
 }
 
 pub struct FmBatchOutcome {
@@ -1407,6 +1424,7 @@ pub fn build_fm_batch<F: FnMut(f32, &str) + Send>(
             options: cfg.options.clone(),
             script_packs: cfg.script_packs.clone(),
             install_script_dlls: cfg.install_script_dlls,
+            auto_download_tnhscript: cfg.auto_download_tnhscript,
         };
 
         let res = build_fm_kpf(&fm_cfg, |frac, msg| {
@@ -1561,6 +1579,7 @@ mod tests {
             },
             script_packs: Vec::new(),
             install_script_dlls: false,
+            auto_download_tnhscript: false,
         };
         let (_rep, ver) = build_fm_kpf(&cfg, |_, _| {}).expect("build_fm_kpf");
         assert!(ver.is_ok());
@@ -1663,11 +1682,13 @@ mod tests {
         assert_eq!(missing_scan.rating, CompatibilityRating::Unsupported);
         assert!(missing_scan.missing_scripts.contains_key("GenericTrap"));
         assert!(missing_scan.missing_by_known_pack.contains_key("tnhScript 3 (Squirrel)"));
+        assert!(report_needs_tnhscript3(&missing_scan));
 
         let resolved_scan =
             scan_fm(&fm_dir, Some(&rem), std::slice::from_ref(&pack_dir)).unwrap();
         assert_eq!(resolved_scan.rating, CompatibilityRating::High);
         assert!(resolved_scan.missing_scripts.is_empty());
+        assert!(!report_needs_tnhscript3(&resolved_scan));
         assert!(resolved_scan.external_pack_scripts.contains_key("GenericTrap"));
         assert_eq!(
             resolved_scan.external_script_dlls,
@@ -1687,6 +1708,7 @@ mod tests {
             },
             script_packs: vec![pack_dir],
             install_script_dlls: false,
+            auto_download_tnhscript: false,
         };
         let (_rep, ver) = build_fm_kpf(&cfg, |_, _| {}).expect("build without dll install");
         assert!(ver.is_ok());
@@ -1800,6 +1822,7 @@ mod tests {
             },
             script_packs: Vec::new(),
             install_script_dlls: false,
+            auto_download_tnhscript: false,
         };
         let outcome = build_fm_batch(&batch_cfg, |_, _| {}).unwrap();
         assert_eq!(outcome.succeeded.len(), 2);

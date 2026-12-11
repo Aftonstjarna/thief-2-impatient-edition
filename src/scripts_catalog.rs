@@ -233,6 +233,85 @@ pub fn identify_known_pack(script_name: &str) -> Option<KnownScriptPack> {
     None
 }
 
+const TNHSCRIPT3_COMMIT: &str = "bf6cc4f4da40ca0a136c57bb5a6d71ffc09f18b5";
+const TNHSCRIPT3_FILES: &[(&str, &str, &str)] = &[
+    (
+        "sq_scripts/tnhScript.nut",
+        "sq_scripts/tnhScript.nut",
+        "class GenericTrap",
+    ),
+    ("extra/SqDoor.nut", "sq_scripts/SqDoor.nut", "class SqDoor"),
+    ("LICENSE.txt", "LICENSE.txt", "GNU GENERAL PUBLIC LICENSE"),
+];
+
+pub fn cached_tnhscript3_dir() -> PathBuf {
+    crate::detect::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("t2-re-impatient-installer")
+        .join("script_packs")
+        .join("tnhscript3")
+}
+
+pub fn is_valid_tnhscript3_dir(dir: &Path) -> bool {
+    dir.join("sq_scripts/tnhScript.nut").is_file() && dir.join("sq_scripts/SqDoor.nut").is_file()
+}
+
+pub fn find_cached_tnhscript3() -> Option<PathBuf> {
+    let dir = cached_tnhscript3_dir();
+    if is_valid_tnhscript3_dir(&dir) {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+pub fn download_tnhscript3<F: FnMut(&str)>(mut log: F) -> Result<PathBuf, String> {
+    if let Some(cached) = find_cached_tnhscript3() {
+        log(&format!("Using cached tnhScript 3 at {}", cached.display()));
+        return Ok(cached);
+    }
+
+    let dir = cached_tnhscript3_dir();
+    fs::create_dir_all(dir.join("sq_scripts"))
+        .map_err(|e| format!("Failed creating tnhScript cache dir: {}", e))?;
+
+    log("Downloading tnhScript 3 (GPLv3) from github.com/whoopdedo/tnhscript...");
+    for &(remote_rel, local_rel, marker) in TNHSCRIPT3_FILES {
+        let url = format!(
+            "https://raw.githubusercontent.com/whoopdedo/tnhscript/{}/{}",
+            TNHSCRIPT3_COMMIT, remote_rel
+        );
+        let resp = ureq::get(&url)
+            .call()
+            .map_err(|e| format!("Failed downloading {}: {}", remote_rel, e))?;
+        let mut bytes = Vec::new();
+        resp.into_reader()
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Failed reading {}: {}", remote_rel, e))?;
+        let text = String::from_utf8_lossy(&bytes);
+        if bytes.is_empty() || !text.contains(marker) {
+            return Err(format!(
+                "Downloaded {} did not match expected content",
+                remote_rel
+            ));
+        }
+
+        let dest = dir.join(local_rel);
+        let tmp = dest.with_extension("download.tmp");
+        fs::write(&tmp, &bytes).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Failed writing {}: {}", tmp.display(), e)
+        })?;
+        fs::rename(&tmp, &dest).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Failed saving {}: {}", dest.display(), e)
+        })?;
+    }
+
+    log(&format!("tnhScript 3 ready at {}", dir.display()));
+    Ok(dir)
+}
+
 #[derive(Clone, Debug)]
 pub struct ExternalScriptNut {
     pub pack_label: String,
@@ -886,5 +965,41 @@ mod tests {
         assert!(names.contains("NVBookHack"));
         assert!(names.contains("NVRelayTrap2"));
         assert!(!names.contains("bad_nv"));
+    }
+
+    #[test]
+    fn test_tnhscript3_dir_validation_and_loading() {
+        let tmp = std::env::temp_dir().join("t2_tnhscript3_cache_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sq_scripts")).unwrap();
+        assert!(!is_valid_tnhscript3_dir(&tmp));
+
+        fs::write(
+            tmp.join("sq_scripts/tnhScript.nut"),
+            "class TrapCamAttach extends GenericTrap {}\n",
+        )
+        .unwrap();
+        assert!(!is_valid_tnhscript3_dir(&tmp));
+
+        fs::write(
+            tmp.join("sq_scripts/SqDoor.nut"),
+            "class SqDoor extends SqRootScript {}\n",
+        )
+        .unwrap();
+        assert!(is_valid_tnhscript3_dir(&tmp));
+
+        let packs = ExternalScriptPacks::load(std::slice::from_ref(&tmp)).unwrap();
+        assert_eq!(packs.nuts.len(), 2);
+        let cat = ScriptCatalog::load(None, &[], &packs);
+        assert_eq!(
+            cat.classify_script("TrapCamAttach"),
+            ScriptSupport::ExternalPack("t2_tnhscript3_cache_test".to_string())
+        );
+        assert_eq!(
+            cat.classify_script("SqDoor"),
+            ScriptSupport::ExternalPack("t2_tnhscript3_cache_test".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

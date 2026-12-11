@@ -5,6 +5,7 @@ use crate::detect::{
 };
 use crate::ffmpeg::{download_ffmpeg, find_ffmpeg};
 use crate::fm::{build_fm_batch, discover_fm_targets, scan_fm, FmBatchConfig};
+use crate::scripts_catalog::find_cached_tnhscript3;
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -45,6 +46,7 @@ struct RunJobConfig {
     fm_targets: Vec<PathBuf>,
     script_packs: Vec<PathBuf>,
     install_script_dlls: bool,
+    auto_download_tnhscript: bool,
 }
 
 pub struct InstallerApp {
@@ -59,6 +61,7 @@ pub struct InstallerApp {
     fm_status_text: String,
     script_packs: Vec<PathBuf>,
     install_script_dlls: bool,
+    auto_download_tnhscript: bool,
     t2_info: T2InstallInfo,
     rem_info: RemasterInstallInfo,
     ffmpeg_found: Option<PathBuf>,
@@ -95,6 +98,7 @@ impl InstallerApp {
             fm_status_text: String::new(),
             script_packs: Vec::new(),
             install_script_dlls: false,
+            auto_download_tnhscript: true,
             t2_info,
             rem_info,
             ffmpeg_found,
@@ -244,7 +248,14 @@ impl InstallerApp {
         } else {
             None
         };
-        let script_packs = self.script_packs.clone();
+        let mut script_packs = self.script_packs.clone();
+        if self.auto_download_tnhscript {
+            if let Some(cached) = find_cached_tnhscript3() {
+                if !script_packs.contains(&cached) {
+                    script_packs.push(cached);
+                }
+            }
+        }
         let shared = Arc::clone(&self.shared);
         {
             let mut s = shared.lock().unwrap();
@@ -350,6 +361,7 @@ impl InstallerApp {
                 options: job.options,
                 script_packs: job.script_packs,
                 install_script_dlls: job.install_script_dlls,
+                auto_download_tnhscript: job.auto_download_tnhscript,
             };
             match build_fm_batch(&batch_cfg, |frac, msg| {
                 Self::push_event(
@@ -398,6 +410,7 @@ impl InstallerApp {
             fm_targets: self.fm_targets.clone(),
             script_packs: self.script_packs.clone(),
             install_script_dlls: self.install_script_dlls,
+            auto_download_tnhscript: self.auto_download_tnhscript,
         };
         let shared = Arc::clone(&self.shared);
         {
@@ -589,6 +602,13 @@ impl InstallerApp {
             self.script_packs.remove(idx);
         }
 
+        ui.add_enabled(
+            !locked,
+            egui::Checkbox::new(
+                &mut self.auto_download_tnhscript,
+                "Auto-download tnhScript 3 (GPLv3) when an FM needs it",
+            ),
+        );
         ui.add_enabled(
             !locked,
             egui::Checkbox::new(

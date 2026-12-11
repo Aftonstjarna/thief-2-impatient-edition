@@ -15,7 +15,8 @@ use builder::{build_thief2_kpf, verify_kpf, BuildConfig, BuildOptions};
 use clap::Parser;
 use detect::{detect_remaster_install, detect_t2_install, inspect_remaster_dir, inspect_t2_dir};
 use ffmpeg::{download_ffmpeg, find_ffmpeg};
-use fm::{build_fm_batch, discover_fm_targets, scan_fm, FmBatchConfig};
+use fm::{build_fm_batch, discover_fm_targets, report_needs_tnhscript3, scan_fm, FmBatchConfig};
+use scripts_catalog::download_tnhscript3;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -88,6 +89,10 @@ struct Cli {
     /// Install external 64-bit *-windows-x86_64.dll files from --script-pack into the Remastered folder
     #[arg(long)]
     install_script_dlls: bool,
+
+    /// Automatically download and cache tnhScript 3 (GPLv3) when an FM needs it
+    #[arg(long)]
+    download_tnhscript: bool,
 }
 
 fn attach_parent_console_if_windows() {
@@ -179,11 +184,19 @@ fn run_cli(args: Cli) -> Result<(), String> {
         let rem_dir = args.remaster.or_else(detect_remaster_install);
         let targets = discover_fm_targets(fm_path)?;
         let total = targets.len();
+        let mut scan_packs = args.script_packs.clone();
         for (idx, target) in targets.iter().enumerate() {
             if total > 1 {
                 println!("=== [{}/{}] {} ===", idx + 1, total, target.display());
             }
-            let rep = scan_fm(target, rem_dir.as_deref(), &args.script_packs)?;
+            let mut rep = scan_fm(target, rem_dir.as_deref(), &scan_packs)?;
+            if args.download_tnhscript && report_needs_tnhscript3(&rep) {
+                let tnh_dir = download_tnhscript3(|m| println!("{}", m))?;
+                if !scan_packs.contains(&tnh_dir) {
+                    scan_packs.push(tnh_dir);
+                }
+                rep = scan_fm(target, rem_dir.as_deref(), &scan_packs)?;
+            }
             print!("{}", rep.format_human());
         }
         if total > 1 {
@@ -273,6 +286,7 @@ fn run_cli(args: Cli) -> Result<(), String> {
             options,
             script_packs: args.script_packs,
             install_script_dlls: args.install_script_dlls,
+            auto_download_tnhscript: args.download_tnhscript,
         };
         let outcome = build_fm_batch(&batch_cfg, |frac, msg| {
             println!("[{:3}%] {}", (frac * 100.0) as u32, msg);
