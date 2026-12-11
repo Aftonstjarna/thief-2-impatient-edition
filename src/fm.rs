@@ -589,6 +589,11 @@ fn build_fm_cfg(existing: Option<&str>, meta: &FmMetadata) -> Vec<u8> {
             let trimmed = line.trim();
             if !trimmed.is_empty() && !trimmed.starts_with(';') {
                 if let Some(k) = trimmed.split_whitespace().next() {
+                    if k.eq_ignore_ascii_case("starting_mission")
+                        || k.eq_ignore_ascii_case("starting_mission_id")
+                    {
+                        continue;
+                    }
                     existing_keys.insert(k.to_ascii_lowercase());
                 }
             }
@@ -596,9 +601,6 @@ fn build_fm_cfg(existing: Option<&str>, meta: &FmMetadata) -> Vec<u8> {
         }
     }
 
-    if !existing_keys.contains("starting_mission") {
-        lines.push(format!("starting_mission {}", meta.starting_mission));
-    }
     if !existing_keys.contains("mission_map") && !meta.mission_map.is_empty() {
         let nums: Vec<String> = meta.mission_map.iter().map(ToString::to_string).collect();
         lines.push(format!("mission_map {}", nums.join(" ")));
@@ -2459,5 +2461,41 @@ mod tests {
         assert!(sub_txt.contains("SG1_IDLE"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_build_fm_cfg_strips_and_omits_starting_mission() {
+        let meta = FmMetadata {
+            title: "Test FM".to_string(),
+            author: "Tester".to_string(),
+            description: "Desc".to_string(),
+            slug: "test_fm".to_string(),
+            missions: vec![24],
+            mission_map: vec![24],
+            starting_mission: 24,
+        };
+
+        let fresh = String::from_utf8(build_fm_cfg(None, &meta)).unwrap();
+        assert!(fresh.contains("mission_map 24\r\n"));
+        assert!(!fresh.to_ascii_lowercase().contains("starting_mission"));
+
+        let existing = concat!(
+            "; keep comment starting_mission 1\n",
+            "starting_mission 24\r\n",
+            "STARTING_MISSION_ID 24\r\n",
+            "jump_speed_boost 1.4\r\n"
+        );
+        let stripped = String::from_utf8(build_fm_cfg(Some(existing), &meta)).unwrap();
+        assert!(stripped.contains("; keep comment starting_mission 1"));
+        assert!(stripped.contains("jump_speed_boost 1.4"));
+        assert!(stripped.contains("mission_map 24"));
+        assert!(!stripped
+            .lines()
+            .filter(|l| !l.trim_start().starts_with(';'))
+            .any(|l| {
+                let k = l.split_whitespace().next().unwrap_or("");
+                k.eq_ignore_ascii_case("starting_mission")
+                    || k.eq_ignore_ascii_case("starting_mission_id")
+            }));
     }
 }

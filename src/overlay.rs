@@ -122,4 +122,27 @@ mod tests {
         assert!(trap_body.contains("d.slice(0, 1).tolower()"));
         assert!(trap_body.contains("op != \"a\" && op != \"r\""));
     }
+
+    #[test]
+    fn test_meta_fm_cfg_omits_starting_mission() {
+        let fm_cfg = super::OVERLAY_META
+            .iter()
+            .find(|f| f.kpf_path.eq_ignore_ascii_case("fm.cfg"))
+            .expect("fm.cfg present in OVERLAY_META");
+        let txt = std::str::from_utf8(fm_cfg.bytes).expect("valid UTF-8");
+        for line in txt.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(';') {
+                continue;
+            }
+            let key = trimmed.split_whitespace().next().unwrap_or("");
+            assert!(
+                !key.eq_ignore_ascii_case("starting_mission")
+                    && !key.eq_ignore_ascii_case("starting_mission_id"),
+                "assets/meta/fm.cfg must not set {}",
+                key
+            );
+        }
+        assert!(txt.contains("mission_map 1 2 4 5 6 7 9 8 10 11 14 15 12 13 16"));
+    }
 }
