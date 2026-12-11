@@ -942,6 +942,239 @@ fn mirror_remaster_overrides(
     Ok(())
 }
 
+fn is_sub_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_ws_and_comments(raw: &[u8], mut i: usize) -> usize {
+    while i < raw.len() {
+        if raw[i].is_ascii_whitespace() {
+            i += 1;
+        } else if raw[i..].starts_with(b"//") {
+            i += 2;
+            while i < raw.len() && raw[i] != b'\n' {
+                i += 1;
+            }
+            if i < raw.len() {
+                i += 1;
+            }
+        } else if raw[i..].starts_with(b"/*") {
+            i += 2;
+            while i + 1 < raw.len() && !(raw[i] == b'*' && raw[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < raw.len() { i + 2 } else { raw.len() };
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn copy_comment_or_string(raw: &[u8], i: usize, out: &mut Vec<u8>) -> Option<usize> {
+    if raw[i] == b'"' {
+        let mut j = i + 1;
+        while j < raw.len() {
+            if raw[j] == b'\\' && j + 1 < raw.len() {
+                j += 2;
+            } else if raw[j] == b'"' {
+                j += 1;
+                break;
+            } else {
+                j += 1;
+            }
+        }
+        out.extend_from_slice(&raw[i..j]);
+        return Some(j);
+    }
+    if raw[i..].starts_with(b"//") || raw[i..].starts_with(b"/*") {
+        let end = skip_ws_and_comments(raw, i);
+        out.extend_from_slice(&raw[i..end]);
+        return Some(end);
+    }
+    None
+}
+
+fn parse_quoted_stem(raw: &[u8], start: usize) -> Option<(String, usize)> {
+    if raw.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut j = start + 1;
+    let mut s = String::new();
+    while j < raw.len() {
+        if raw[j] == b'\\' && j + 1 < raw.len() {
+            s.push((raw[j + 1] as char).to_ascii_lowercase());
+            j += 2;
+        } else if raw[j] == b'"' {
+            let norm = s
+                .strip_suffix(".wav")
+                .or_else(|| s.strip_suffix(".ogg"))
+                .unwrap_or(&s)
+                .to_string();
+            return Some((norm, j + 1));
+        } else {
+            s.push((raw[j] as char).to_ascii_lowercase());
+            j += 1;
+        }
+    }
+    None
+}
+
+fn find_matching_brace_end(raw: &[u8], open_brace_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut j = open_brace_idx;
+    while j < raw.len() {
+        if raw[j] == b'"' {
+            j += 1;
+            while j < raw.len() {
+                if raw[j] == b'\\' && j + 1 < raw.len() {
+                    j += 2;
+                } else if raw[j] == b'"' {
+                    j += 1;
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+        } else if raw[j..].starts_with(b"//") || raw[j..].starts_with(b"/*") {
+            j = skip_ws_and_comments(raw, j);
+        } else if raw[j] == b'{' {
+            depth += 1;
+            j += 1;
+        } else if raw[j] == b'}' {
+            depth -= 1;
+            j += 1;
+            if depth == 0 {
+                return Some(j);
+            }
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+fn match_overridden_sub_block(
+    raw: &[u8],
+    i: usize,
+    overridden_stems: &HashSet<String>,
+) -> Option<usize> {
+    if i > 0 && is_sub_ident_byte(raw[i - 1]) {
+        return None;
+    }
+    let kw_len = if raw
+        .get(i..i + 8)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"multisub"))
+    {
+        8
+    } else if raw
+        .get(i..i + 3)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"sub"))
+    {
+        3
+    } else {
+        return None;
+    };
+    if raw.get(i + kw_len).is_some_and(|&b| is_sub_ident_byte(b)) {
+        return None;
+    }
+
+    let str_pos = skip_ws_and_comments(raw, i + kw_len);
+    let (stem, after_quote) = parse_quoted_stem(raw, str_pos)?;
+    if !overridden_stems.contains(&stem) {
+        return None;
+    }
+
+    let brace_pos = skip_ws_and_comments(raw, after_quote);
+    if raw.get(brace_pos) != Some(&b'{') {
+        return None;
+    }
+    let mut end = find_matching_brace_end(raw, brace_pos)?;
+    while end < raw.len() && matches!(raw[end], b' ' | b'\t') {
+        end += 1;
+    }
+    if raw.get(end) == Some(&b'\r') {
+        end += 1;
+    }
+    if raw.get(end) == Some(&b'\n') {
+        end += 1;
+    }
+    Some(end)
+}
+
+fn strip_sub_entries_for_stems(raw: &[u8], overridden_stems: &HashSet<String>) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < raw.len() {
+        if let Some(next_i) = copy_comment_or_string(raw, i, &mut out) {
+            i = next_i;
+            continue;
+        }
+        if let Some(end) = match_overridden_sub_block(raw, i, overridden_stems) {
+            let mut line_start = out.len();
+            while line_start > 0 && matches!(out[line_start - 1], b' ' | b'\t') {
+                line_start -= 1;
+            }
+            if line_start == 0 || out[line_start - 1] == b'\n' {
+                out.truncate(line_start);
+            }
+            i = end;
+            changed = true;
+            continue;
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn prune_overridden_base_subtitles(
+    fm_staged_keys: &HashSet<String>,
+    fm_snd_by_basename: &BTreeMap<String, String>,
+    filtered: &mut BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> Result<(), String> {
+    let fm_snd_stems: HashSet<String> = fm_snd_by_basename
+        .keys()
+        .map(|bn| {
+            bn.strip_suffix(".wav")
+                .or_else(|| bn.strip_suffix(".ogg"))
+                .unwrap_or(bn)
+                .to_string()
+        })
+        .collect();
+    if fm_snd_stems.is_empty() {
+        return Ok(());
+    }
+
+    let sub_keys: Vec<(String, String)> = filtered
+        .iter()
+        .filter(|(k, _)| {
+            !fm_staged_keys.contains(*k) && k.starts_with("subtitles/") && k.ends_with(".sub")
+        })
+        .map(|(k, e)| (k.clone(), e.canon_path.clone()))
+        .collect();
+
+    for (k, canon_path) in sub_keys {
+        let Some(entry) = filtered.get(&k) else {
+            continue;
+        };
+        let raw = entry.src.read_bytes(opened_zips)?;
+        if let Some(patched) = strip_sub_entries_for_stems(&raw, &fm_snd_stems) {
+            stage_memory(filtered, canon_path, patched);
+        }
+    }
+
+    Ok(())
+}
+
 fn unshadow_fm_entries(
     fm_staged_keys: &HashSet<String>,
     filtered: &mut BTreeMap<String, StagedEntry>,
@@ -958,7 +1191,8 @@ fn unshadow_fm_entries(
         cats,
         opts,
         opened_zips,
-    )
+    )?;
+    prune_overridden_base_subtitles(fm_staged_keys, &fm_snd_by_basename, filtered, opened_zips)
 }
 
 fn apply_fm_overlay(
@@ -2103,6 +2337,126 @@ mod tests {
         assert_eq!(read_entry(&mut za, "snd/karras/gar0101.wav"), b"FM_KARRAS_GAR0101");
         assert_eq!(read_entry(&mut za, "snd/garrett/english/garbrea1.wav"), b"FM_GARBREA1");
         assert_eq!(read_entry(&mut za, "intrface/english/debrief.str"), b"FM_DEBRIEF");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_strip_sub_entries_for_stems() {
+        let sample = concat!(
+            "SUB1\r\n",
+            "// keep comment Sub \"MC41104B\" { Text \"x\" }\r\n",
+            "{\r\n",
+            "\tType \"convo\"\r\n",
+            "\tSub \"MC41104B\" { Text \"Dost thou \\\"doubt\\\" } here?\" }\r\n",
+            "\tMultiSub \"MC41104D\"\r\n",
+            "\t{\r\n",
+            "\t\t{ Time \"0\" Length \"5000\" Text \"Good.\" }\r\n",
+            "\t\t{ Time \"4000\" Length \"5000\" Text \"Hold thy tongue.\" }\r\n",
+            "\t}\r\n",
+            "\tSub \"SG1_IDLE\" { Text \"Quiet night.\" }\r\n",
+            "}\r\n"
+        );
+        let stems: HashSet<String> = ["mc41104b", "mc41104d"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let out = strip_sub_entries_for_stems(sample.as_bytes(), &stems).expect("changed");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("// keep comment Sub \"MC41104B\""));
+        assert!(!text.contains("\tSub \"MC41104B\""));
+        assert!(!text.contains("MultiSub \"MC41104D\""));
+        assert!(!text.contains("Hold thy tongue."));
+        assert!(text.contains("\tSub \"SG1_IDLE\" { Text \"Quiet night.\" }"));
+
+        let empty_stems = HashSet::new();
+        assert!(strip_sub_entries_for_stems(sample.as_bytes(), &empty_stems).is_none());
+    }
+
+    #[test]
+    fn test_fm_prunes_base_subtitles_and_movie_srts() {
+        let tmp = std::env::temp_dir().join("t2_fm_prune_subtitles_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let t2 = tmp.join("t2");
+        let rem = tmp.join("remaster");
+        let fm_dir = tmp.join("fm_src");
+        fs::create_dir_all(t2.join("RES")).unwrap();
+        fs::create_dir_all(t2.join("subtitles")).unwrap();
+        fs::create_dir_all(rem.join("fms")).unwrap();
+        fs::create_dir_all(fm_dir.join("snd/Mech4")).unwrap();
+        fs::create_dir_all(fm_dir.join("snd/Karras")).unwrap();
+
+        fs::write(t2.join("dark.gam"), build_minimal_db(&[])).unwrap();
+        fs::write(t2.join("miss1.mis"), build_minimal_db(&[])).unwrap();
+        fs::write(
+            t2.join("subtitles/SUBTITLES.SUB"),
+            concat!(
+                "SUB1\r\n{\r\n\tType \"convo\"\r\n",
+                "\tSub \"MC41104B\" { Text \"Angelwatch 1\" }\r\n",
+                "\tMultiSub \"MC41104D\" {\r\n\t\t{ Time \"0\" Length \"1000\" Text \"Angelwatch 2\" }\r\n\t}\r\n",
+                "\tSub \"GAR0101\" { Text \"Better check my map.\" }\r\n",
+                "\tSub \"SG1_IDLE\" { Text \"Nothing out here.\" }\r\n",
+                "}\r\n"
+            ),
+        )
+        .unwrap();
+        fs::write(t2.join("subtitles/MOVIES.SUB"), b"SUB1\r\n").unwrap();
+        fs::write(t2.join("subtitles/MOVIE_B01.SRT"), b"1\r\n00:00:01,000 --> 00:00:02,000\r\nIntro\r\n").unwrap();
+
+        for rp in ["thief.kpf", "thiefee.kpf"] {
+            ZipWriter::new(File::create(rem.join(rp)).unwrap())
+                .finish()
+                .unwrap();
+        }
+        fs::write(rem.join("Thief1Remastered.exe"), b"MZ").unwrap();
+
+        fs::write(fm_dir.join("miss20.mis"), build_minimal_db(&[])).unwrap();
+        fs::write(fm_dir.join("snd/Mech4/mc41104B.wav"), b"FM_WAV_B").unwrap();
+        fs::write(fm_dir.join("snd/Mech4/mc41104D.wav"), b"FM_WAV_D").unwrap();
+        fs::write(fm_dir.join("snd/Karras/gar0101.wav"), b"FM_WAV_G").unwrap();
+
+        let out_kpf = rem.join("fms/prune_subs_test.kpf");
+        let cfg = FmBuildConfig {
+            fm_path: fm_dir,
+            t2_dir: t2,
+            remaster_dir: rem,
+            output_kpf: out_kpf.clone(),
+            ffmpeg_path: None,
+            options: BuildOptions {
+                skip_movies: true,
+                include_t2fix: true,
+                ..BuildOptions::default()
+            },
+            script_packs: Vec::new(),
+            install_script_dlls: false,
+            auto_download_tnhscript: false,
+        };
+        let (_rep, ver) = build_fm_kpf(&cfg, |_, _| {}).expect("build_fm_kpf");
+        assert!(ver.is_ok());
+
+        let mut za = ZipArchive::new(File::open(&out_kpf).unwrap()).unwrap();
+        let has_entry_ci = |zip: &ZipArchive<File>, target_low: &str| -> bool {
+            (0..zip.len()).any(|i| {
+                zip.name_for_index(i)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target_low))
+            })
+        };
+        assert!(!has_entry_ci(&za, "subtitles/movies.sub"));
+        assert!(!has_entry_ci(&za, "subtitles/movie_b01.srt"));
+        assert!(has_entry_ci(&za, "subtitles/subtitles.sub"));
+
+        let mut sub_txt = String::new();
+        for i in 0..za.len() {
+            let mut e = za.by_index(i).unwrap();
+            if e.name().eq_ignore_ascii_case("subtitles/subtitles.sub") {
+                std::io::Read::read_to_string(&mut e, &mut sub_txt).unwrap();
+                break;
+            }
+        }
+        assert!(!sub_txt.contains("MC41104B"));
+        assert!(!sub_txt.contains("MC41104D"));
+        assert!(!sub_txt.contains("GAR0101"));
+        assert!(sub_txt.contains("SG1_IDLE"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

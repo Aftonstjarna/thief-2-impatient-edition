@@ -664,8 +664,18 @@ pub(crate) fn stage_t2fix_layers(
     }
 
     if !include_official_missions {
-        entries.retain(|low, _| !is_official_mission_or_dml(low));
+        entries.retain(|low, _| {
+            !is_official_mission_or_dml(low) && !is_official_t2_movie_subtitle(low)
+        });
     }
+}
+
+fn is_official_t2_movie_subtitle(low: &str) -> bool {
+    if !low.starts_with("subtitles/") {
+        return false;
+    }
+    let fname = low.rsplit('/').next().unwrap_or("");
+    fname == "movies.sub" || (fname.starts_with("movie_") && fname.ends_with(".srt"))
 }
 
 fn is_official_mission_or_dml(low: &str) -> bool {
