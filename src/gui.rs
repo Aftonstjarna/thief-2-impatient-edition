@@ -4,8 +4,9 @@ use crate::detect::{
     RemasterInstallInfo, T2InstallInfo,
 };
 use crate::ffmpeg::{download_ffmpeg, find_ffmpeg};
+use crate::fm::{build_fm_batch, discover_fm_targets, scan_fm, FmBatchConfig};
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 enum WorkerEvent {
@@ -22,10 +23,30 @@ struct SharedState {
     events: Vec<WorkerEvent>,
 }
 
+struct RunJobConfig {
+    t2_dir: PathBuf,
+    rem_dir: PathBuf,
+    ffmpeg_found: Option<PathBuf>,
+    options: BuildOptions,
+    install_t2: bool,
+    convert_fms: bool,
+    fm_targets: Vec<PathBuf>,
+    script_packs: Vec<PathBuf>,
+    install_script_dlls: bool,
+}
+
 pub struct InstallerApp {
     t2_path: String,
     remaster_path: String,
     ffmpeg_path: String,
+    fm_path: String,
+    install_t2: bool,
+    convert_fms: bool,
+    fm_targets: Vec<PathBuf>,
+    fm_valid: bool,
+    fm_status_text: String,
+    script_packs: Vec<PathBuf>,
+    install_script_dlls: bool,
     t2_info: T2InstallInfo,
     rem_info: RemasterInstallInfo,
     ffmpeg_found: Option<PathBuf>,
@@ -47,13 +68,21 @@ impl InstallerApp {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let t2_info = inspect_t2_dir(PathBuf::from(&t2_path).as_path());
-        let rem_info = inspect_remaster_dir(PathBuf::from(&remaster_path).as_path());
+        let t2_info = inspect_t2_dir(Path::new(&t2_path));
+        let rem_info = inspect_remaster_dir(Path::new(&remaster_path));
 
-        Self {
+        let mut app = Self {
             t2_path,
             remaster_path,
             ffmpeg_path,
+            fm_path: String::new(),
+            install_t2: true,
+            convert_fms: false,
+            fm_targets: Vec::new(),
+            fm_valid: false,
+            fm_status_text: String::new(),
+            script_packs: Vec::new(),
+            install_script_dlls: false,
             t2_info,
             rem_info,
             ffmpeg_found,
@@ -64,18 +93,57 @@ impl InstallerApp {
                 logs: Vec::new(),
                 events: Vec::new(),
             })),
+        };
+        app.refresh_fm_status();
+        app
+    }
+
+    fn refresh_fm_status(&mut self) {
+        let trimmed = self.fm_path.trim();
+        if trimmed.is_empty() {
+            self.fm_targets.clear();
+            self.fm_valid = false;
+            self.fm_status_text =
+                "Select an FM .zip, extracted mission folder, or batch folder of FMs.".into();
+            return;
+        }
+        match discover_fm_targets(Path::new(trimmed)) {
+            Ok(list) => {
+                self.fm_valid = true;
+                self.fm_status_text = if list.len() == 1 {
+                    let name = list[0]
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("FM");
+                    format!("1 FM ready: {}", name)
+                } else {
+                    format!("{} FMs found in folder (batch mode)", list.len())
+                };
+                self.fm_targets = list;
+            }
+            Err(e) => {
+                self.fm_targets.clear();
+                self.fm_valid = false;
+                self.fm_status_text = e;
+            }
         }
     }
 
     fn refresh_status(&mut self) {
-        self.t2_info = inspect_t2_dir(PathBuf::from(self.t2_path.trim()).as_path());
-        self.rem_info = inspect_remaster_dir(PathBuf::from(self.remaster_path.trim()).as_path());
+        self.t2_info = inspect_t2_dir(Path::new(self.t2_path.trim()));
+        self.rem_info = inspect_remaster_dir(Path::new(self.remaster_path.trim()));
         let ff_ov = if self.ffmpeg_path.trim().is_empty() {
             None
         } else {
             Some(PathBuf::from(self.ffmpeg_path.trim()))
         };
         self.ffmpeg_found = find_ffmpeg(ff_ov.as_deref());
+        self.refresh_fm_status();
+    }
+
+    fn push_event(shared: &Arc<Mutex<SharedState>>, ctx: &egui::Context, ev: WorkerEvent) {
+        shared.lock().unwrap().events.push(ev);
+        ctx.request_repaint();
     }
 
     fn start_ffmpeg_download(&self, ctx: egui::Context) {
@@ -87,27 +155,176 @@ impl InstallerApp {
         }
         std::thread::spawn(move || {
             let res = download_ffmpeg(|msg| {
-                let mut s = shared.lock().unwrap();
-                s.events.push(WorkerEvent::Progress(0.05, msg.to_string()));
-                ctx.request_repaint();
+                Self::push_event(&shared, &ctx, WorkerEvent::Progress(0.05, msg.to_string()));
             });
-            let mut s = shared.lock().unwrap();
             match res {
-                Ok(p) => s.events.push(WorkerEvent::FfmpegDownloaded(p)),
-                Err(e) => s.events.push(WorkerEvent::Error(e)),
+                Ok(p) => Self::push_event(&shared, &ctx, WorkerEvent::FfmpegDownloaded(p)),
+                Err(e) => Self::push_event(&shared, &ctx, WorkerEvent::Error(e)),
             }
-            ctx.request_repaint();
         });
     }
 
-    fn start_install(&self, ctx: egui::Context) {
-        let rem = PathBuf::from(self.remaster_path.trim());
-        let cfg = BuildConfig {
+    fn start_fm_scan(&self, ctx: egui::Context) {
+        let targets = self.fm_targets.clone();
+        let rem_dir = if self.rem_info.valid {
+            Some(PathBuf::from(self.remaster_path.trim()))
+        } else {
+            None
+        };
+        let script_packs = self.script_packs.clone();
+        let shared = Arc::clone(&self.shared);
+        {
+            let mut s = shared.lock().unwrap();
+            s.busy = true;
+            s.progress = 0.0;
+            s.logs.clear();
+            s.logs.push(format!("Scanning {} FM target(s)...", targets.len()));
+        }
+        std::thread::spawn(move || {
+            let total = targets.len().max(1);
+            for (idx, target) in targets.iter().enumerate() {
+                let frac = (idx + 1) as f32 / total as f32;
+                let header = if total > 1 {
+                    format!("--- [{}/{}] {} ---", idx + 1, total, target.display())
+                } else {
+                    format!("--- {} ---", target.display())
+                };
+                Self::push_event(&shared, &ctx, WorkerEvent::Progress(frac * 0.95, header));
+                match scan_fm(target, rem_dir.as_deref(), &script_packs) {
+                    Ok(rep) => {
+                        for line in rep.format_human().lines() {
+                            Self::push_event(
+                                &shared,
+                                &ctx,
+                                WorkerEvent::Progress(frac * 0.95, line.to_string()),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        Self::push_event(
+                            &shared,
+                            &ctx,
+                            WorkerEvent::Progress(frac * 0.95, format!("Scan error: {}", e)),
+                        );
+                    }
+                }
+            }
+            Self::push_event(
+                &shared,
+                &ctx,
+                WorkerEvent::Done(format!("Preflight scan finished ({} target(s)).", targets.len())),
+            );
+        });
+    }
+
+    fn run_combined_worker(
+        job: RunJobConfig,
+        shared: Arc<Mutex<SharedState>>,
+        ctx: egui::Context,
+    ) {
+        let t2_units = usize::from(job.install_t2) as f32;
+        let fm_units = if job.convert_fms {
+            job.fm_targets.len() as f32
+        } else {
+            0.0
+        };
+        let total_units = (t2_units + fm_units).max(1.0);
+        let mut summary_parts = Vec::new();
+
+        if job.install_t2 {
+            let cfg = BuildConfig {
+                t2_dir: job.t2_dir.clone(),
+                remaster_dir: job.rem_dir.clone(),
+                output_kpf: job.rem_dir.join("fms").join("thief_2.kpf"),
+                ffmpeg_path: job.ffmpeg_found.clone(),
+                options: job.options.clone(),
+            };
+            let t2_span = 1.0 / total_units;
+            let res = build_thief2_kpf(&cfg, |frac, msg| {
+                Self::push_event(
+                    &shared,
+                    &ctx,
+                    WorkerEvent::Progress(frac.clamp(0.0, 1.0) * t2_span, msg.to_string()),
+                );
+            });
+            match res {
+                Ok(rep) => {
+                    let msg = format!(
+                        "Thief II installed ({} files, {:.1} MB).",
+                        rep.total_entries,
+                        rep.total_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                    Self::push_event(&shared, &ctx, WorkerEvent::Progress(t2_span, msg.clone()));
+                    summary_parts.push(msg);
+                }
+                Err(e) => {
+                    Self::push_event(&shared, &ctx, WorkerEvent::Error(e));
+                    return;
+                }
+            }
+        }
+
+        if job.convert_fms {
+            let base = t2_units / total_units;
+            let span = fm_units / total_units;
+            let batch_cfg = FmBatchConfig {
+                targets: job.fm_targets,
+                t2_dir: job.t2_dir,
+                remaster_dir: job.rem_dir.clone(),
+                output_dir: job.rem_dir.join("fms"),
+                explicit_single_output: None,
+                ffmpeg_path: job.ffmpeg_found,
+                options: job.options,
+                script_packs: job.script_packs,
+                install_script_dlls: job.install_script_dlls,
+            };
+            match build_fm_batch(&batch_cfg, |frac, msg| {
+                Self::push_event(
+                    &shared,
+                    &ctx,
+                    WorkerEvent::Progress(base + span * frac.clamp(0.0, 1.0), msg.to_string()),
+                );
+            }) {
+                Ok(outcome) => {
+                    let fm_summary = format!(
+                        "FMs: {} converted, {} failed.",
+                        outcome.succeeded.len(),
+                        outcome.failed.len()
+                    );
+                    summary_parts.push(fm_summary);
+                    if !outcome.failed.is_empty() {
+                        for (path, err) in &outcome.failed {
+                            Self::push_event(
+                                &shared,
+                                &ctx,
+                                WorkerEvent::Progress(1.0, format!("Failed {}: {}", path.display(), err)),
+                            );
+                        }
+                        Self::push_event(&shared, &ctx, WorkerEvent::Error(summary_parts.join(" ")));
+                        return;
+                    }
+                }
+                Err(e) => {
+                    Self::push_event(&shared, &ctx, WorkerEvent::Error(e));
+                    return;
+                }
+            }
+        }
+
+        Self::push_event(&shared, &ctx, WorkerEvent::Done(summary_parts.join(" ")));
+    }
+
+    fn start_run(&self, ctx: egui::Context) {
+        let job = RunJobConfig {
             t2_dir: PathBuf::from(self.t2_path.trim()),
-            remaster_dir: rem.clone(),
-            output_kpf: rem.join("fms").join("thief_2.kpf"),
-            ffmpeg_path: self.ffmpeg_found.clone(),
+            rem_dir: PathBuf::from(self.remaster_path.trim()),
+            ffmpeg_found: self.ffmpeg_found.clone(),
             options: self.options.clone(),
+            install_t2: self.install_t2,
+            convert_fms: self.convert_fms,
+            fm_targets: self.fm_targets.clone(),
+            script_packs: self.script_packs.clone(),
+            install_script_dlls: self.install_script_dlls,
         };
         let shared = Arc::clone(&self.shared);
         {
@@ -115,25 +332,9 @@ impl InstallerApp {
             s.busy = true;
             s.progress = 0.0;
             s.logs.clear();
-            s.logs.push("Starting installation...".into());
+            s.logs.push("Starting selected task(s)...".into());
         }
-        std::thread::spawn(move || {
-            let res = build_thief2_kpf(&cfg, |frac, msg| {
-                let mut s = shared.lock().unwrap();
-                s.events.push(WorkerEvent::Progress(frac, msg.to_string()));
-                ctx.request_repaint();
-            });
-            let mut s = shared.lock().unwrap();
-            match res {
-                Ok(rep) => s.events.push(WorkerEvent::Done(format!(
-                    "Install complete ({} files, {:.1} MB).",
-                    rep.total_entries,
-                    rep.total_bytes as f64 / (1024.0 * 1024.0)
-                ))),
-                Err(e) => s.events.push(WorkerEvent::Error(e)),
-            }
-            ctx.request_repaint();
-        });
+        std::thread::spawn(move || Self::run_combined_worker(job, shared, ctx));
     }
 
     fn drain_worker_events(&mut self) -> bool {
@@ -199,6 +400,53 @@ impl InstallerApp {
         changed
     }
 
+    fn render_fm_picker(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let mut fm_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("FM Zip or Folder:");
+            fm_changed |= ui
+                .add_enabled(!busy, egui::TextEdit::singleline(&mut self.fm_path).desired_width(340.0))
+                .changed();
+            if ui.add_enabled(!busy, egui::Button::new("Zip...")).clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("FM archive", &["zip"])
+                    .pick_file()
+                {
+                    self.fm_path = p.to_string_lossy().into_owned();
+                    fm_changed = true;
+                }
+            }
+            if ui.add_enabled(!busy, egui::Button::new("Folder...")).clicked() {
+                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                    self.fm_path = p.to_string_lossy().into_owned();
+                    fm_changed = true;
+                }
+            }
+        });
+        if fm_changed {
+            self.refresh_fm_status();
+        }
+        if self.fm_valid {
+            ui.weak(&self.fm_status_text);
+        } else {
+            ui.colored_label(egui::Color32::from_rgb(235, 110, 110), &self.fm_status_text);
+        }
+    }
+
+    fn render_tasks_section(&mut self, ui: &mut egui::Ui, busy: bool) {
+        ui.horizontal(|ui| {
+            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.install_t2, "Install Thief II campaign"));
+            ui.add_enabled(
+                !busy,
+                egui::Checkbox::new(&mut self.convert_fms, "Convert Thief II fan mission(s)"),
+            );
+        });
+        if self.convert_fms {
+            ui.add_space(4.0);
+            self.render_fm_picker(ui, busy);
+        }
+    }
+
     fn render_ffmpeg_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) {
         ui.horizontal(|ui| {
             ui.label("Cutscene converter (ffmpeg):");
@@ -235,6 +483,51 @@ impl InstallerApp {
         });
     }
 
+    fn render_script_packs_section(&mut self, ui: &mut egui::Ui, busy: bool) {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("External script packs:");
+            if ui.add_enabled(!busy, egui::Button::new("Add File...")).clicked() {
+                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                    if !self.script_packs.contains(&p) {
+                        self.script_packs.push(p);
+                    }
+                }
+            }
+            if ui.add_enabled(!busy, egui::Button::new("Add Folder...")).clicked() {
+                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                    if !self.script_packs.contains(&p) {
+                        self.script_packs.push(p);
+                    }
+                }
+            }
+            if !self.script_packs.is_empty() && ui.add_enabled(!busy, egui::Button::new("Clear")).clicked() {
+                self.script_packs.clear();
+            }
+        });
+
+        let mut remove_idx = None;
+        for (idx, pack) in self.script_packs.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.weak(pack.display().to_string());
+                if ui.add_enabled(!busy, egui::Button::new("Remove")).clicked() {
+                    remove_idx = Some(idx);
+                }
+            });
+        }
+        if let Some(idx) = remove_idx {
+            self.script_packs.remove(idx);
+        }
+
+        ui.add_enabled(
+            !busy,
+            egui::Checkbox::new(
+                &mut self.install_script_dlls,
+                "Install 64-bit script DLLs from script packs into Remastered folder",
+            ),
+        );
+    }
+
     fn render_options_section(&mut self, ui: &mut egui::Ui, busy: bool) {
         egui::CollapsingHeader::new("Advanced options")
             .default_open(false)
@@ -245,7 +538,57 @@ impl InstallerApp {
                 ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.unshadow_tier2, "Use Remastered HD shared models"));
                 ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.clean_tier3, "Remove unused 32-bit binaries and duplicate files"));
                 ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.skip_movies, "Skip cutscene and briefing video conversion"));
+                self.render_script_packs_section(ui, busy);
             });
+    }
+
+    fn action_button_label(&self, busy: bool) -> String {
+        if busy {
+            return "Working...".into();
+        }
+        let fm_count = self.fm_targets.len();
+        match (self.install_t2, self.convert_fms) {
+            (true, true) if fm_count == 1 => "Install Thief II & Convert 1 FM".into(),
+            (true, true) => format!("Install Thief II & Convert {} FMs", fm_count.max(1)),
+            (true, false) => "Install Thief II".into(),
+            (false, true) if fm_count <= 1 => "Convert FM".into(),
+            (false, true) => format!("Convert {} FMs", fm_count),
+            (false, false) => "Select a task above".into(),
+        }
+    }
+
+    fn render_action_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) {
+        let t2_ff_ok = !self.install_t2 || self.options.skip_movies || self.ffmpeg_found.is_some();
+        let fm_ready = !self.convert_fms || (self.fm_valid && !self.fm_targets.is_empty());
+        let can_run = !busy
+            && self.t2_info.valid
+            && self.rem_info.valid
+            && (self.install_t2 || self.convert_fms)
+            && t2_ff_ok
+            && fm_ready;
+
+        ui.horizontal(|ui| {
+            let label = self.action_button_label(busy);
+            if ui.add_enabled(can_run, egui::Button::new(label)).clicked() {
+                self.start_run(ctx.clone());
+            }
+            if self.convert_fms {
+                let can_scan = !busy && self.rem_info.valid && self.fm_valid && !self.fm_targets.is_empty();
+                if ui.add_enabled(can_scan, egui::Button::new("Scan FMs")).clicked() {
+                    self.start_fm_scan(ctx.clone());
+                }
+            }
+            if !can_run
+                && !busy
+                && self.t2_info.valid
+                && self.rem_info.valid
+                && self.install_t2
+                && !self.options.skip_movies
+                && self.ffmpeg_found.is_none()
+            {
+                ui.weak("Download or locate ffmpeg, or skip videos in Advanced options.");
+            }
+        });
     }
 }
 
@@ -258,8 +601,8 @@ impl eframe::App for InstallerApp {
         let busy = self.shared.lock().unwrap().busy;
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Thief II for Thief Remastered");
-            ui.weak("Builds a playable Thief II campaign inside your Remastered folder.");
+            ui.heading("Thief II & FM Installer for Thief Remastered");
+            ui.weak("Install Thief II, convert Thief II fan missions, or both into your Remastered folder.");
             ui.add_space(10.0);
 
             let mut need_refresh = false;
@@ -285,33 +628,17 @@ impl eframe::App for InstallerApp {
                 self.refresh_status();
             }
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
+            self.render_tasks_section(ui, busy);
+
+            ui.add_space(8.0);
             self.render_ffmpeg_row(ui, ctx, busy);
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             self.render_options_section(ui, busy);
 
-            ui.add_space(12.0);
-            let can_install = !busy
-                && self.t2_info.valid
-                && self.rem_info.valid
-                && (self.options.skip_movies || self.ffmpeg_found.is_some());
-
-            ui.horizontal(|ui| {
-                let button_label = if busy { "Installing..." } else { "Install Thief II" };
-                if ui.add_enabled(can_install, egui::Button::new(button_label)).clicked() {
-                    self.start_install(ctx.clone());
-                }
-                if !can_install
-                    && !busy
-                    && self.t2_info.valid
-                    && self.rem_info.valid
-                    && !self.options.skip_movies
-                    && self.ffmpeg_found.is_none()
-                {
-                    ui.weak("Download or locate ffmpeg, or skip videos in Advanced options.");
-                }
-            });
+            ui.add_space(10.0);
+            self.render_action_row(ui, ctx, busy);
 
             let s = self.shared.lock().unwrap();
             let show_progress = busy || s.progress > 0.0;
@@ -339,12 +666,12 @@ impl eframe::App for InstallerApp {
 pub fn run_gui() -> Result<(), String> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([660.0, 420.0])
-            .with_min_inner_size([560.0, 340.0]),
+            .with_inner_size([680.0, 500.0])
+            .with_min_inner_size([580.0, 380.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "Thief II Remastered Installer",
+        "Thief II & FM Installer for Thief Remastered",
         opts,
         Box::new(|_cc| Ok(Box::new(InstallerApp::new()))),
     )

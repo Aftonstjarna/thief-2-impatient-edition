@@ -14,7 +14,7 @@ use crate::overlay::{OVERLAY_MATERIALS, OVERLAY_SCRIPTS};
 use crate::scripts_catalog::{
     identify_known_pack, ExternalScriptPacks, ModuleSupport, ScriptCatalog, ScriptSupport,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -1195,6 +1195,236 @@ pub fn build_fm_kpf<F: FnMut(f32, &str) + Send>(
     Ok((report, verify_rep))
 }
 
+fn is_ignored_dir_entry_name(name: &str) -> bool {
+    name.starts_with('.') || name.eq_ignore_ascii_case("__macosx")
+}
+
+fn dir_has_direct_mission(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for dent in rd.flatten() {
+        let p = dent.path();
+        if !p.is_file() {
+            continue;
+        }
+        if let Some(low) = p.file_name().and_then(|n| n.to_str()).map(str::to_ascii_lowercase) {
+            if parse_mission_num_from_key(&low).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn dir_looks_like_single_fm(dir: &Path) -> bool {
+    if dir_has_direct_mission(dir) {
+        return true;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut subdirs = Vec::new();
+    for dent in rd.flatten() {
+        let p = dent.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_ignored_dir_entry_name(name) {
+            continue;
+        }
+        if p.is_file() && name.to_ascii_lowercase().ends_with(".zip") {
+            return false;
+        }
+        if p.is_dir() {
+            subdirs.push(p);
+        }
+    }
+    subdirs.len() == 1 && dir_has_direct_mission(&subdirs[0])
+}
+
+/// Resolves an FM `.zip`, single extracted FM folder, or batch folder containing
+/// multiple `.zip` archives and/or extracted FM folders into sorted target paths.
+pub fn discover_fm_targets(path: &Path) -> Result<Vec<PathBuf>, String> {
+    if !path.exists() {
+        return Err(format!("FM path does not exist: {}", path.display()));
+    }
+    if path.is_file() {
+        let is_zip = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".zip"));
+        if is_zip {
+            return Ok(vec![path.to_path_buf()]);
+        }
+        return Err(format!(
+            "Unsupported FM file {}: expected a .zip archive or folder",
+            path.display()
+        ));
+    }
+    if !path.is_dir() {
+        return Err(format!("FM path is neither a file nor directory: {}", path.display()));
+    }
+    if dir_has_direct_mission(path) {
+        return Ok(vec![path.to_path_buf()]);
+    }
+
+    let rd = fs::read_dir(path)
+        .map_err(|e| format!("Read FM folder {}: {}", path.display(), e))?;
+    let mut children: Vec<(String, PathBuf)> = Vec::new();
+    for dent in rd.flatten() {
+        let p = dent.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_ignored_dir_entry_name(name) {
+            continue;
+        }
+        let is_fm_zip = p.is_file() && name.to_ascii_lowercase().ends_with(".zip");
+        let is_fm_dir = p.is_dir() && dir_looks_like_single_fm(&p);
+        if is_fm_zip || is_fm_dir {
+            children.push((name.to_string(), p));
+        }
+    }
+    children.sort_by(|a, b| {
+        a.0.to_ascii_lowercase()
+            .cmp(&b.0.to_ascii_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let targets: Vec<PathBuf> = children.into_iter().map(|(_, p)| p).collect();
+    if targets.is_empty() {
+        return Err(format!(
+            "No Thief II FM (.zip or extracted mission folder) found in {}",
+            path.display()
+        ));
+    }
+    Ok(targets)
+}
+
+pub struct FmBatchConfig {
+    pub targets: Vec<PathBuf>,
+    pub t2_dir: PathBuf,
+    pub remaster_dir: PathBuf,
+    pub output_dir: PathBuf,
+    pub explicit_single_output: Option<PathBuf>,
+    pub ffmpeg_path: Option<PathBuf>,
+    pub options: BuildOptions,
+    pub script_packs: Vec<PathBuf>,
+    pub install_script_dlls: bool,
+}
+
+pub struct FmBatchOutcome {
+    pub succeeded: Vec<(PathBuf, PathBuf, FmPreflightReport, VerificationReport)>,
+    pub failed: Vec<(PathBuf, String)>,
+}
+
+fn next_unique_slug(base_slug: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base_slug.to_string()) {
+        return base_slug.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let cand = format!("{}_{}", base_slug, suffix);
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        suffix += 1;
+    }
+}
+
+pub fn build_fm_batch<F: FnMut(f32, &str) + Send>(
+    cfg: &FmBatchConfig,
+    mut on_progress: F,
+) -> Result<FmBatchOutcome, String> {
+    if cfg.targets.is_empty() {
+        return Err("No FM targets specified".into());
+    }
+
+    let total = cfg.targets.len();
+    let mut used_slugs = HashSet::new();
+    let mut outcome = FmBatchOutcome {
+        succeeded: Vec::new(),
+        failed: Vec::new(),
+    };
+
+    for (idx, target) in cfg.targets.iter().enumerate() {
+        let label = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("fm")
+            .to_string();
+        let base_frac = idx as f32 / total as f32;
+        let span = 1.0 / total as f32;
+
+        let scan = match scan_fm(target, Some(&cfg.remaster_dir), &cfg.script_packs) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("[{}/{} {}] Scan failed: {}", idx + 1, total, label, e);
+                on_progress(base_frac + span, &msg);
+                outcome.failed.push((target.clone(), e));
+                continue;
+            }
+        };
+
+        let out_kpf = if total == 1 {
+            if let Some(explicit) = &cfg.explicit_single_output {
+                explicit.clone()
+            } else {
+                let slug = next_unique_slug(&scan.meta.slug, &mut used_slugs);
+                cfg.output_dir.join(format!("{}.kpf", slug))
+            }
+        } else {
+            let slug = next_unique_slug(&scan.meta.slug, &mut used_slugs);
+            cfg.output_dir.join(format!("{}.kpf", slug))
+        };
+
+        let fm_cfg = FmBuildConfig {
+            fm_path: target.clone(),
+            t2_dir: cfg.t2_dir.clone(),
+            remaster_dir: cfg.remaster_dir.clone(),
+            output_kpf: out_kpf.clone(),
+            ffmpeg_path: cfg.ffmpeg_path.clone(),
+            options: cfg.options.clone(),
+            script_packs: cfg.script_packs.clone(),
+            install_script_dlls: cfg.install_script_dlls,
+        };
+
+        let res = build_fm_kpf(&fm_cfg, |frac, msg| {
+            let scaled = base_frac + span * frac.clamp(0.0, 1.0);
+            if total > 1 {
+                on_progress(scaled, &format!("[{}/{} {}] {}", idx + 1, total, label, msg));
+            } else {
+                on_progress(scaled, msg);
+            }
+        });
+
+        match res {
+            Ok((rep, ver)) => {
+                let summary = format!(
+                    "[{}/{} {}] Converted -> {} ({} entries, {} bytes, {})",
+                    idx + 1,
+                    total,
+                    label,
+                    out_kpf.display(),
+                    ver.total_entries,
+                    ver.total_bytes,
+                    rep.rating.as_str()
+                );
+                on_progress(base_frac + span, &summary);
+                outcome.succeeded.push((target.clone(), out_kpf, rep, ver));
+            }
+            Err(e) => {
+                let err_msg = format!("[{}/{} {}] Failed: {}", idx + 1, total, label, e);
+                on_progress(base_frac + span, &err_msg);
+                outcome.failed.push((target.clone(), e));
+            }
+        }
+    }
+
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1421,6 +1651,107 @@ mod tests {
         cfg.install_script_dlls = true;
         build_fm_kpf(&cfg, |_, _| {}).expect("build with dll install");
         assert!(rem.join("testmod-windows-x86_64.dll").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_discover_fm_targets_single_and_batch() {
+        let tmp = std::env::temp_dir().join("t2_discover_fm_targets_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("single_dir")).unwrap();
+        fs::create_dir_all(tmp.join("wrapped_dir/inner")).unwrap();
+        fs::create_dir_all(tmp.join("batch/fm_extracted")).unwrap();
+        fs::create_dir_all(tmp.join("batch/__MACOSX")).unwrap();
+
+        fs::write(tmp.join("single.zip"), b"PK").unwrap();
+        fs::write(tmp.join("single_dir/miss5.mis"), b"").unwrap();
+        fs::write(tmp.join("wrapped_dir/inner/miss6.mis"), b"").unwrap();
+
+        fs::write(tmp.join("batch/a_first.zip"), b"PK").unwrap();
+        fs::write(tmp.join("batch/fm_extracted/miss1.mis"), b"").unwrap();
+        fs::write(tmp.join("batch/z_last.zip"), b"PK").unwrap();
+        fs::write(tmp.join("batch/readme.txt"), b"ignore").unwrap();
+
+        assert_eq!(
+            discover_fm_targets(&tmp.join("single.zip")).unwrap(),
+            vec![tmp.join("single.zip")]
+        );
+        assert_eq!(
+            discover_fm_targets(&tmp.join("single_dir")).unwrap(),
+            vec![tmp.join("single_dir")]
+        );
+        assert_eq!(
+            discover_fm_targets(&tmp.join("wrapped_dir")).unwrap(),
+            vec![tmp.join("wrapped_dir/inner")]
+        );
+        assert_eq!(
+            discover_fm_targets(&tmp.join("batch")).unwrap(),
+            vec![
+                tmp.join("batch/a_first.zip"),
+                tmp.join("batch/fm_extracted"),
+                tmp.join("batch/z_last.zip"),
+            ]
+        );
+        assert!(discover_fm_targets(&tmp.join("batch/readme.txt")).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_build_fm_batch_dedup_slugs_and_isolates_failure() {
+        let tmp = std::env::temp_dir().join("t2_fm_batch_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let t2 = tmp.join("t2");
+        let rem = tmp.join("remaster");
+        let batch_dir = tmp.join("batch_fms");
+        fs::create_dir_all(t2.join("RES")).unwrap();
+        fs::create_dir_all(rem.join("fms")).unwrap();
+        fs::create_dir_all(&batch_dir).unwrap();
+
+        fs::write(t2.join("dark.gam"), build_minimal_db(&[])).unwrap();
+        fs::write(t2.join("miss1.mis"), build_minimal_db(&[])).unwrap();
+        for rp in ["thief.kpf", "thiefee.kpf"] {
+            ZipWriter::new(File::create(rem.join(rp)).unwrap())
+                .finish()
+                .unwrap();
+        }
+        fs::write(rem.join("Thief1Remastered.exe"), b"MZ").unwrap();
+
+        let mis_bytes = build_minimal_db(&[]);
+        for fname in ["fm_a.zip", "fm_b.zip"] {
+            let mut zw = ZipWriter::new(File::create(batch_dir.join(fname)).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("fminfo.xml", opts).unwrap();
+            zw.write_all(b"<FMInfo><Name>Same Title</Name></FMInfo>").unwrap();
+            zw.start_file("miss20.mis", opts).unwrap();
+            zw.write_all(&mis_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        fs::write(batch_dir.join("broken.zip"), b"not a zip").unwrap();
+
+        let targets = discover_fm_targets(&batch_dir).unwrap();
+        assert_eq!(targets.len(), 3);
+
+        let batch_cfg = FmBatchConfig {
+            targets,
+            t2_dir: t2,
+            remaster_dir: rem.clone(),
+            output_dir: rem.join("fms"),
+            explicit_single_output: None,
+            ffmpeg_path: None,
+            options: BuildOptions {
+                skip_movies: true,
+                ..BuildOptions::default()
+            },
+            script_packs: Vec::new(),
+            install_script_dlls: false,
+        };
+        let outcome = build_fm_batch(&batch_cfg, |_, _| {}).unwrap();
+        assert_eq!(outcome.succeeded.len(), 2);
+        assert_eq!(outcome.failed.len(), 1);
+        assert!(rem.join("fms/same_title.kpf").exists());
+        assert!(rem.join("fms/same_title_2.kpf").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

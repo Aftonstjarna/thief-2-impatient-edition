@@ -15,7 +15,7 @@ use builder::{build_thief2_kpf, verify_kpf, BuildConfig, BuildOptions};
 use clap::Parser;
 use detect::{detect_remaster_install, detect_t2_install, inspect_remaster_dir, inspect_t2_dir};
 use ffmpeg::{download_ffmpeg, find_ffmpeg};
-use fm::{build_fm_kpf, scan_fm, FmBuildConfig};
+use fm::{build_fm_batch, discover_fm_targets, scan_fm, FmBatchConfig};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -33,9 +33,13 @@ struct Cli {
     #[arg(long)]
     remaster: Option<PathBuf>,
 
-    /// Explicit output .kpf path (defaults to <remaster>/fms/thief_2.kpf)
+    /// Explicit output .kpf path (single build) or output directory (batch / combined builds)
     #[arg(long)]
     output: Option<PathBuf>,
+
+    /// Install the Thief II campaign (default when --fm is not specified; combine with --fm to run both)
+    #[arg(long)]
+    thief2: bool,
 
     /// Path to ffmpeg binary
     #[arg(long)]
@@ -69,13 +73,13 @@ struct Cli {
     #[arg(long, value_name = "KPF_PATH")]
     verify_only: Option<PathBuf>,
 
-    /// Analyze a Thief II FM (.zip or directory) for Remastered compatibility and exit
+    /// Analyze a Thief II FM (.zip, FM directory, or batch folder) for Remastered compatibility and exit
     #[arg(long, value_name = "FM_PATH")]
     fm_scan: Option<PathBuf>,
 
-    /// Convert a Thief II FM (.zip or directory) into a Remastered .kpf archive
+    /// Convert Thief II FM(s) (.zip, FM directory, or batch folder) into Remastered .kpf archive(s)
     #[arg(long, value_name = "FM_PATH")]
-    fm: Option<PathBuf>,
+    fm: Vec<PathBuf>,
 
     /// External Squirrel (.nut/.zip/dir) or 64-bit OSM DLL script pack (repeatable)
     #[arg(long = "script-pack", value_name = "PATH")]
@@ -161,6 +165,11 @@ fn resolve_ffmpeg_if_needed(
     Ok(ff)
 }
 
+fn output_is_kpf_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("kpf"))
+}
+
 fn run_cli(args: Cli) -> Result<(), String> {
     if let Some(kpf) = args.verify_only.as_deref() {
         return run_verify_only(kpf);
@@ -168,8 +177,18 @@ fn run_cli(args: Cli) -> Result<(), String> {
 
     if let Some(fm_path) = args.fm_scan.as_deref() {
         let rem_dir = args.remaster.or_else(detect_remaster_install);
-        let rep = scan_fm(fm_path, rem_dir.as_deref(), &args.script_packs)?;
-        print!("{}", rep.format_human());
+        let targets = discover_fm_targets(fm_path)?;
+        let total = targets.len();
+        for (idx, target) in targets.iter().enumerate() {
+            if total > 1 {
+                println!("=== [{}/{}] {} ===", idx + 1, total, target.display());
+            }
+            let rep = scan_fm(target, rem_dir.as_deref(), &args.script_packs)?;
+            print!("{}", rep.format_human());
+        }
+        if total > 1 {
+            println!("Scanned {} FMs in {}.", total, fm_path.display());
+        }
         return Ok(());
     }
 
@@ -182,57 +201,95 @@ fn run_cli(args: Cli) -> Result<(), String> {
         clean_tier3: !args.no_tier3,
     };
 
-    if let Some(fm_path) = args.fm {
-        let scan = scan_fm(&fm_path, Some(&rem_dir), &args.script_packs)?;
-        print!("{}", scan.format_human());
-        let needs_ff = !options.skip_movies && scan.avi_count > 0;
-        let ff = resolve_ffmpeg_if_needed(needs_ff, args.ffmpeg.as_deref(), args.download_ffmpeg)?;
-        let output_kpf = args
-            .output
-            .unwrap_or_else(|| rem_dir.join("fms").join(format!("{}.kpf", scan.meta.slug)));
-        let cfg = FmBuildConfig {
-            fm_path,
+    let mut fm_targets = Vec::new();
+    for p in &args.fm {
+        fm_targets.extend(discover_fm_targets(p)?);
+    }
+    let run_fms = !fm_targets.is_empty();
+    let run_t2 = args.thief2 || !run_fms;
+
+    if let Some(out) = args.output.as_deref() {
+        if run_t2 && run_fms && output_is_kpf_file(out) {
+            return Err("--output must be a directory when installing both Thief II and FMs".into());
+        }
+        if fm_targets.len() > 1 && output_is_kpf_file(out) {
+            return Err("--output must be a directory when converting multiple FMs".into());
+        }
+    }
+
+    let mut needs_ff = run_t2 && !options.skip_movies;
+    if !needs_ff && run_fms && !options.skip_movies {
+        for target in &fm_targets {
+            if let Ok(scan) = scan_fm(target, Some(&rem_dir), &args.script_packs) {
+                if scan.avi_count > 0 {
+                    needs_ff = true;
+                    break;
+                }
+            }
+        }
+    }
+    let ff = resolve_ffmpeg_if_needed(needs_ff, args.ffmpeg.as_deref(), args.download_ffmpeg)?;
+
+    let default_fms_dir = rem_dir.join("fms");
+
+    if run_t2 {
+        let output_kpf = match args.output.as_deref() {
+            Some(out) if !run_fms && output_is_kpf_file(out) => out.to_path_buf(),
+            Some(out) => out.join("thief_2.kpf"),
+            None => default_fms_dir.join("thief_2.kpf"),
+        };
+        let cfg = BuildConfig {
+            t2_dir: t2_dir.clone(),
+            remaster_dir: rem_dir.clone(),
+            output_kpf,
+            ffmpeg_path: ff.clone(),
+            options: options.clone(),
+        };
+        let rep = build_thief2_kpf(&cfg, |frac, msg| {
+            println!("[{:3}%] {}", (frac * 100.0) as u32, msg);
+        })?;
+        println!(
+            "Thief II install complete: {} entries, {} bytes, 0 errors.",
+            rep.total_entries, rep.total_bytes
+        );
+    }
+
+    if run_fms {
+        let (output_dir, explicit_single_output) = match args.output.as_deref() {
+            Some(out) if !run_t2 && fm_targets.len() == 1 && output_is_kpf_file(out) => (
+                out.parent().unwrap_or(&default_fms_dir).to_path_buf(),
+                Some(out.to_path_buf()),
+            ),
+            Some(out) => (out.to_path_buf(), None),
+            None => (default_fms_dir, None),
+        };
+        let batch_cfg = FmBatchConfig {
+            targets: fm_targets,
             t2_dir,
             remaster_dir: rem_dir,
-            output_kpf,
+            output_dir,
+            explicit_single_output,
             ffmpeg_path: ff,
             options,
             script_packs: args.script_packs,
             install_script_dlls: args.install_script_dlls,
         };
-        let (rep, ver) = build_fm_kpf(&cfg, |frac, msg| {
+        let outcome = build_fm_batch(&batch_cfg, |frac, msg| {
             println!("[{:3}%] {}", (frac * 100.0) as u32, msg);
         })?;
         println!(
-            "FM conversion complete ({}): {} -> {} entries, {} bytes.",
-            rep.rating.as_str(),
-            cfg.output_kpf.display(),
-            ver.total_entries,
-            ver.total_bytes
+            "FM conversion complete: {} succeeded, {} failed.",
+            outcome.succeeded.len(),
+            outcome.failed.len()
         );
-        return Ok(());
+        if !outcome.failed.is_empty() {
+            for (p, err) in &outcome.failed {
+                eprintln!("Failed FM {}: {}", p.display(), err);
+            }
+            return Err(format!("{} FM(s) failed to convert", outcome.failed.len()));
+        }
     }
 
-    let ff = resolve_ffmpeg_if_needed(!options.skip_movies, args.ffmpeg.as_deref(), args.download_ffmpeg)?;
-    let output_kpf = args
-        .output
-        .unwrap_or_else(|| rem_dir.join("fms").join("thief_2.kpf"));
-
-    let cfg = BuildConfig {
-        t2_dir,
-        remaster_dir: rem_dir,
-        output_kpf,
-        ffmpeg_path: ff,
-        options,
-    };
-
-    let rep = build_thief2_kpf(&cfg, |frac, msg| {
-        println!("[{:3}%] {}", (frac * 100.0) as u32, msg);
-    })?;
-    println!(
-        "Install complete: {} entries, {} bytes, 0 errors.",
-        rep.total_entries, rep.total_bytes
-    );
     Ok(())
 }
 
