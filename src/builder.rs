@@ -1,9 +1,10 @@
+use crate::darkdb::{generate_trapflags_dml, parse_dark_db};
 use crate::detect::{find_ci_path, T2_MISSION_NUMS};
 use crate::dml::patch_dml_content;
 use crate::ffmpeg::{convert_movies_parallel, extract_mission_thumbs_only, MovieJob};
 use crate::imgconv::{dds_to_png, make_campaign_image_png, resize_png_to_thumb};
 use crate::overlay::{OVERLAY_DMLS, OVERLAY_MATERIALS, OVERLAY_META, OVERLAY_SCRIPTS, STOCK_DARK_GAM_DML};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -71,7 +72,7 @@ impl VerificationReport {
     }
 }
 
-enum SourceEntry {
+pub(crate) enum SourceEntry {
     Disk(PathBuf),
     ZipIdx {
         zip_path: PathBuf,
@@ -83,7 +84,7 @@ enum SourceEntry {
 }
 
 impl SourceEntry {
-    fn read_bytes(&self, opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>) -> Result<Vec<u8>, String> {
+    pub(crate) fn read_bytes(&self, opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>) -> Result<Vec<u8>, String> {
         match self {
             SourceEntry::Disk(p) => fs::read(p).map_err(|e| format!("Read {}: {}", p.display(), e)),
             SourceEntry::ZipIdx { zip_path, idx, .. } => {
@@ -129,9 +130,9 @@ impl SourceEntry {
     }
 }
 
-struct StagedEntry {
-    canon_path: String,
-    src: SourceEntry,
+pub(crate) struct StagedEntry {
+    pub(crate) canon_path: String,
+    pub(crate) src: SourceEntry,
 }
 
 /// Maps a Thief II .crf filename stem to its archive VFS subdirectory prefix.
@@ -176,7 +177,7 @@ fn load_kpf_catalog(path: Option<PathBuf>) -> HashMap<String, (u64, u32)> {
     map
 }
 
-fn add_zip_or_crf(
+pub(crate) fn add_zip_or_crf(
     archive_path: &Path,
     forced_prefix: Option<&str>,
     skip_thief1_dir: bool,
@@ -287,7 +288,7 @@ fn parse_cam_mod_paths(t2_dir: &Path) -> Vec<PathBuf> {
     mods
 }
 
-fn is_authoring_junk(low: &str) -> bool {
+pub(crate) fn is_authoring_junk(low: &str) -> bool {
     let junk_exts = [
         ".jbf", ".psd", ".exe", ".bat", ".1", ".foparchn", ".rc", ".lst", ".ind", ".map", ".mjo",
     ];
@@ -358,14 +359,14 @@ pub fn is_official_t2_dml(low: &str) -> bool {
     false
 }
 
-struct RemasterCatalogs {
+pub(crate) struct RemasterCatalogs {
     thief: HashMap<String, (u64, u32)>,
     thiefee: HashMap<String, (u64, u32)>,
     mods_thiefee: HashMap<String, (u64, u32)>,
 }
 
 impl RemasterCatalogs {
-    fn load(remaster_dir: &Path) -> Self {
+    pub(crate) fn load(remaster_dir: &Path) -> Self {
         Self {
             thief: load_kpf_catalog(find_ci_path(remaster_dir, &["thief.kpf"])),
             thiefee: load_kpf_catalog(find_ci_path(remaster_dir, &["thiefee.kpf"])),
@@ -374,7 +375,11 @@ impl RemasterCatalogs {
     }
 }
 
-fn stage_memory(entries: &mut BTreeMap<String, StagedEntry>, canon_path: impl Into<String>, bytes: Vec<u8>) {
+pub(crate) fn stage_memory(
+    entries: &mut BTreeMap<String, StagedEntry>,
+    canon_path: impl Into<String>,
+    bytes: Vec<u8>,
+) {
     let canon_path = canon_path.into();
     entries.insert(
         canon_path.to_ascii_lowercase(),
@@ -385,7 +390,7 @@ fn stage_memory(entries: &mut BTreeMap<String, StagedEntry>, canon_path: impl In
     );
 }
 
-fn stage_disk(entries: &mut BTreeMap<String, StagedEntry>, canon_path: impl Into<String>, path: PathBuf) {
+pub(crate) fn stage_disk(entries: &mut BTreeMap<String, StagedEntry>, canon_path: impl Into<String>, path: PathBuf) {
     let canon_path = canon_path.into();
     entries.insert(
         canon_path.to_ascii_lowercase(),
@@ -396,7 +401,7 @@ fn stage_disk(entries: &mut BTreeMap<String, StagedEntry>, canon_path: impl Into
     );
 }
 
-fn is_ext_ci(path: &Path, ext: &str) -> bool {
+pub(crate) fn is_ext_ci(path: &Path, ext: &str) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
@@ -536,7 +541,7 @@ fn should_drop_entry(
         .any(|rule| rule.tier.is_enabled(opts) && (rule.matches)(low, src, cats, opened_zips))
 }
 
-fn stage_base_assets(
+pub(crate) fn stage_t2_shared_base(
     t2_dir: &Path,
     entries: &mut BTreeMap<String, StagedEntry>,
 ) -> Result<(), String> {
@@ -575,16 +580,23 @@ fn stage_base_assets(
             stage_disk(entries, root_file, p);
         }
     }
+    Ok(())
+}
+
+fn stage_t2_official_missions(t2_dir: &Path, entries: &mut BTreeMap<String, StagedEntry>) {
     for &m in T2_MISSION_NUMS {
         let mname = format!("miss{}.mis", m);
         if let Some(p) = find_ci_path(t2_dir, &[&mname]) {
             stage_disk(entries, mname, p);
         }
     }
-    Ok(())
 }
 
-fn stage_t2fix_layers(t2_dir: &Path, entries: &mut BTreeMap<String, StagedEntry>) {
+pub(crate) fn stage_t2fix_layers(
+    t2_dir: &Path,
+    entries: &mut BTreeMap<String, StagedEntry>,
+    include_official_missions: bool,
+) {
     if let Some(patch_dir) = find_ci_path(t2_dir, &["PATCH"]).filter(|p| p.is_dir()) {
         add_loose_dir(&patch_dir, "", true, entries);
     }
@@ -622,9 +634,33 @@ fn stage_t2fix_layers(t2_dir: &Path, entries: &mut BTreeMap<String, StagedEntry>
             }
         }
     }
+
+    if !include_official_missions {
+        entries.retain(|low, _| !is_official_mission_or_dml(low));
+    }
 }
 
-fn extract_logo_pcx(
+fn is_official_mission_or_dml(low: &str) -> bool {
+    if low == "miss_all.dml" {
+        return true;
+    }
+    if let Some(rest) = low.strip_prefix("miss").and_then(|s| s.strip_suffix(".mis")) {
+        return rest.parse::<u32>().is_ok_and(|n| T2_MISSION_NUMS.contains(&n));
+    }
+    if let Some(rest) = low.strip_prefix("miss").and_then(|s| s.strip_suffix(".mis.dml")) {
+        return rest.parse::<u32>().is_ok_and(|n| T2_MISSION_NUMS.contains(&n));
+    }
+    if let Some(sub) = low.strip_prefix("dbmods/") {
+        if let Some((dir, _)) = sub.split_once('/') {
+            if let Some(rest) = dir.strip_prefix("miss").and_then(|s| s.strip_suffix(".mis")) {
+                return rest.parse::<u32>().is_ok_and(|n| T2_MISSION_NUMS.contains(&n));
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn extract_logo_pcx(
     entries: &BTreeMap<String, StagedEntry>,
     opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
 ) -> Option<Vec<u8>> {
@@ -643,11 +679,12 @@ fn extract_logo_pcx(
         .and_then(|e| e.src.read_bytes(opened_zips).ok())
 }
 
-fn filter_and_transform_entries(
+pub(crate) fn filter_and_transform_entries(
     entries: BTreeMap<String, StagedEntry>,
     opts: &BuildOptions,
     cats: &RemasterCatalogs,
     opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+    keep_official_mission_dmls: bool,
 ) -> Result<BTreeMap<String, StagedEntry>, String> {
     let mut filtered: BTreeMap<String, StagedEntry> = BTreeMap::new();
 
@@ -663,7 +700,12 @@ fn filter_and_transform_entries(
             continue;
         }
         if low.ends_with(".dml") {
-            if is_official_t2_dml(&low) {
+            let keep = if keep_official_mission_dmls {
+                is_official_t2_dml(&low)
+            } else {
+                is_official_t2_dml(&low) && !is_official_mission_or_dml(&low)
+            };
+            if keep {
                 let raw = item.src.read_bytes(opened_zips)?;
                 let patched = patch_dml_content(&low, &raw);
                 stage_memory(&mut filtered, item.canon_path, patched);
@@ -812,7 +854,7 @@ fn stage_overlay_and_trapflags(
     Ok(())
 }
 
-fn write_and_verify_kpf<F: FnMut(f32, &str)>(
+pub(crate) fn write_and_verify_kpf<F: FnMut(f32, &str)>(
     output_kpf: &Path,
     work_tmp_dir: &Path,
     filtered: BTreeMap<String, StagedEntry>,
@@ -868,15 +910,16 @@ pub fn build_thief2_kpf<F: FnMut(f32, &str) + Send>(
 
     on_progress(0.08, "Collecting Thief II CRFs, missions, and patches...");
     let mut entries: BTreeMap<String, StagedEntry> = BTreeMap::new();
-    stage_base_assets(&cfg.t2_dir, &mut entries)?;
+    stage_t2_shared_base(&cfg.t2_dir, &mut entries)?;
+    stage_t2_official_missions(&cfg.t2_dir, &mut entries);
     if cfg.options.include_t2fix {
-        stage_t2fix_layers(&cfg.t2_dir, &mut entries);
+        stage_t2fix_layers(&cfg.t2_dir, &mut entries, true);
     }
 
     on_progress(0.22, "Filtering, unshadowing Remaster assets, and converting textures/DMLs...");
     let mut opened_zips: HashMap<PathBuf, ZipArchive<File>> = HashMap::new();
     let logo_pcx_bytes = extract_logo_pcx(&entries, &mut opened_zips);
-    let mut filtered = filter_and_transform_entries(entries, &cfg.options, &cats, &mut opened_zips)?;
+    let mut filtered = filter_and_transform_entries(entries, &cfg.options, &cats, &mut opened_zips, true)?;
 
     let work_tmp_dir = cfg
         .output_kpf
@@ -952,244 +995,6 @@ pub fn verify_kpf(kpf_path: &Path) -> Result<VerificationReport, String> {
     }
 
     Ok(rep)
-}
-
-#[derive(Default)]
-struct DarkDbChunkData {
-    trap_flags: HashMap<i32, u32>,
-    scripts: HashMap<i32, ([String; 4], bool)>,
-    metaprops: HashMap<i32, Vec<i32>>,
-}
-
-fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
-    let slice = b.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_i32_le(b: &[u8], off: usize) -> Option<i32> {
-    let slice = b.get(off..off.checked_add(4)?)?;
-    Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn parse_trap_flags_chunk(payload: &[u8], out: &mut HashMap<i32, u32>) {
-    let mut pos = 0usize;
-    while pos + 8 <= payload.len() {
-        let Some(oid) = read_i32_le(payload, pos) else {
-            break;
-        };
-        let Some(sz) = read_u32_le(payload, pos + 4).map(|v| v as usize) else {
-            break;
-        };
-        pos += 8;
-        let Some(end) = pos.checked_add(sz) else {
-            break;
-        };
-        if end > payload.len() {
-            break;
-        }
-        if sz >= 4 {
-            if let Some(flags) = read_u32_le(payload, pos) {
-                out.insert(oid, flags);
-            }
-        }
-        pos = end;
-    }
-}
-
-fn parse_scripts_chunk(payload: &[u8], out: &mut HashMap<i32, ([String; 4], bool)>) {
-    let mut pos = 0usize;
-    while pos + 8 <= payload.len() {
-        let Some(oid) = read_i32_le(payload, pos) else {
-            break;
-        };
-        let Some(sz) = read_u32_le(payload, pos + 4).map(|v| v as usize) else {
-            break;
-        };
-        pos += 8;
-        let Some(end) = pos.checked_add(sz) else {
-            break;
-        };
-        if end > payload.len() {
-            break;
-        }
-        let body = &payload[pos..end];
-        let mut slots: [String; 4] = Default::default();
-        for (s_idx, slot) in slots.iter_mut().enumerate() {
-            if (s_idx + 1) * 32 <= body.len() {
-                let sraw = &body[s_idx * 32..(s_idx + 1) * 32];
-                let slen = sraw.iter().position(|&b| b == 0).unwrap_or(32);
-                *slot = String::from_utf8_lossy(&sraw[..slen]).into_owned();
-            }
-        }
-        let dont_inh = body.len() >= 132 && read_u32_le(body, 128).unwrap_or(0) != 0;
-        out.insert(oid, (slots, dont_inh));
-        pos = end;
-    }
-}
-
-fn parse_metaprop_chunk(payload: &[u8], out: &mut HashMap<i32, Vec<i32>>) {
-    let mut pos = 0usize;
-    while pos + 14 <= payload.len() {
-        let (Some(src), Some(dst)) = (read_i32_le(payload, pos + 4), read_i32_le(payload, pos + 8)) else {
-            break;
-        };
-        out.entry(src).or_default().push(dst);
-        pos += 14;
-    }
-}
-
-fn parse_dark_db(data: &[u8]) -> Option<DarkDbChunkData> {
-    if data.len() < 8 {
-        return None;
-    }
-    let toc_off = read_u32_le(data, 0)? as usize;
-    let count = read_u32_le(data, toc_off)? as usize;
-    let toc_end = toc_off.checked_add(4)?.checked_add(count.checked_mul(20)?)?;
-    if toc_end > data.len() {
-        return None;
-    }
-
-    let mut out = DarkDbChunkData::default();
-    for i in 0..count {
-        let ent_off = toc_off + 4 + i * 20;
-        let raw_name = &data[ent_off..ent_off + 12];
-        let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(12);
-        let cname = String::from_utf8_lossy(&raw_name[..name_len]);
-        let chunk_off = read_u32_le(data, ent_off + 12)? as usize;
-        let chunk_len = read_u32_le(data, ent_off + 16)? as usize;
-        let pay_start = chunk_off.checked_add(24)?;
-        let pay_end = pay_start.checked_add(chunk_len)?;
-        if pay_end > data.len() {
-            continue;
-        }
-        let payload = &data[pay_start..pay_end];
-
-        match cname.as_ref() {
-            "P$TrapFlags" => parse_trap_flags_chunk(payload, &mut out.trap_flags),
-            "P$Scripts" => parse_scripts_chunk(payload, &mut out.scripts),
-            "L$MetaProp" => parse_metaprop_chunk(payload, &mut out.metaprops),
-            _ => {}
-        }
-    }
-
-    Some(out)
-}
-
-fn remap_trapflags_script(name: &str) -> Option<&'static str> {
-    match name {
-        "TrapRelay" => Some("T2TrapRelay"),
-        "TrapConverse" => Some("T2TrapConverse"),
-        "TrapSetQVar" => Some("T2TrapSetQVar"),
-        "TrapPatrol" => Some("T2TrapPatrol"),
-        "TrapRelease" => Some("T2TrapRelease"),
-        "TrapTeleporter" => Some("T2TrapTeleporter"),
-        "TrapRequireAll" => Some("T2TrapRequireAll"),
-        "TrigFlicker" => Some("T2TrigFlicker"),
-        "TrigQVar" => Some("T2TrigQVar"),
-        _ => None,
-    }
-}
-
-fn push_parents(oid: i32, gam: &DarkDbChunkData, mis: &DarkDbChunkData, queue: &mut VecDeque<i32>) {
-    if let Some(parents) = mis.metaprops.get(&oid) {
-        queue.extend(parents.iter().copied());
-    }
-    if let Some(parents) = gam.metaprops.get(&oid) {
-        queue.extend(parents.iter().copied());
-    }
-}
-
-fn effective_trap_flags(oid: i32, gam: &DarkDbChunkData, mis: &DarkDbChunkData) -> u32 {
-    let mut queue = VecDeque::from([oid]);
-    let mut seen = HashSet::new();
-    while let Some(cur) = queue.pop_front() {
-        if !seen.insert(cur) {
-            continue;
-        }
-        let val = if cur > 0 {
-            mis.trap_flags.get(&cur).copied()
-        } else {
-            gam.trap_flags.get(&cur).copied()
-        };
-        if let Some(v) = val {
-            return v;
-        }
-        push_parents(cur, gam, mis, &mut queue);
-    }
-    0
-}
-
-fn effective_scripts(oid: i32, gam: &DarkDbChunkData, mis: &DarkDbChunkData) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut queue = VecDeque::from([oid]);
-    let mut seen = HashSet::new();
-    while let Some(cur) = queue.pop_front() {
-        if !seen.insert(cur) {
-            continue;
-        }
-        let entry = if cur > 0 {
-            mis.scripts.get(&cur)
-        } else {
-            gam.scripts.get(&cur)
-        };
-        let mut stop = false;
-        if let Some((slots, di)) = entry {
-            for s in slots {
-                if !s.is_empty() && out.len() < 4 {
-                    out.push(s.clone());
-                }
-            }
-            stop = *di;
-        }
-        if !stop {
-            push_parents(cur, gam, mis, &mut queue);
-        }
-    }
-    out
-}
-
-fn is_direct_t2_trap_script(name: &str) -> bool {
-    matches!(
-        name,
-        "TrigQVar" | "TrapSetQVar" | "TrapPatrol" | "TrapTeleporter"
-    )
-}
-
-fn generate_trapflags_dml(gam: &DarkDbChunkData, mis: &DarkDbChunkData) -> Option<String> {
-    let mut candidates = BTreeSet::new();
-    for &oid in mis.trap_flags.keys().chain(mis.scripts.keys()).chain(mis.metaprops.keys()) {
-        if oid > 0 {
-            candidates.insert(oid);
-        }
-    }
-
-    let mut body = String::new();
-    for oid in candidates {
-        let has_direct_t2_trap = mis
-            .scripts
-            .get(&oid)
-            .is_some_and(|(slots, _)| slots.iter().any(|s| is_direct_t2_trap_script(s)));
-        if effective_trap_flags(oid, gam, mis) == 0 && !has_direct_t2_trap {
-            continue;
-        }
-        let scripts = effective_scripts(oid, gam, mis);
-        if !scripts.iter().any(|s| remap_trapflags_script(s).is_some()) {
-            continue;
-        }
-
-        body.push_str(&format!("+ObjProp {} \"Scripts\"\r\n{{\r\n", oid));
-        for (idx, s) in scripts.iter().take(4).enumerate() {
-            let mapped = remap_trapflags_script(s).unwrap_or(s.as_str());
-            body.push_str(&format!("\t\"Script {}\" \"{}\"\r\n", idx, mapped));
-        }
-        body.push_str("\t\"Don't Inherit\" TRUE\r\n}\r\n");
-    }
-
-    if body.is_empty() {
-        None
-    } else {
-        Some(format!("DML1\r\n\r\n#script \"squirrel\"\r\n\r\n{}", body))
-    }
 }
 
 #[cfg(test)]
@@ -1292,130 +1097,5 @@ mod tests {
         assert!(!names.iter().any(|n| n.eq_ignore_ascii_case("gen.osm")));
 
         let _ = fs::remove_dir_all(&tmp);
-    }
-
-    fn build_mock_dark_db(chunks: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut buf = vec![0u8; 4]; // placeholder for toc_off
-        let mut toc_entries = Vec::new();
-        for &(name, payload) in chunks {
-            let chunk_off = buf.len() as u32;
-            buf.extend_from_slice(&[0u8; 24]); // 24-byte Dark DB chunk header
-            buf.extend_from_slice(payload);
-            let mut raw_name = [0u8; 12];
-            let nb = name.as_bytes();
-            raw_name[..nb.len().min(12)].copy_from_slice(&nb[..nb.len().min(12)]);
-            toc_entries.push((raw_name, chunk_off, payload.len() as u32));
-        }
-        let toc_off = buf.len() as u32;
-        buf[0..4].copy_from_slice(&toc_off.to_le_bytes());
-        buf.extend_from_slice(&(toc_entries.len() as u32).to_le_bytes());
-        for (raw_name, off, len) in toc_entries {
-            buf.extend_from_slice(&raw_name);
-            buf.extend_from_slice(&off.to_le_bytes());
-            buf.extend_from_slice(&len.to_le_bytes());
-        }
-        buf
-    }
-
-    fn push_script_rec(buf: &mut Vec<u8>, oid: i32, slots: &[&str], dont_inh: bool) {
-        buf.extend_from_slice(&oid.to_le_bytes());
-        buf.extend_from_slice(&132u32.to_le_bytes());
-        for i in 0..4 {
-            let mut slot = [0u8; 32];
-            if let Some(s) = slots.get(i) {
-                let sb = s.as_bytes();
-                slot[..sb.len().min(31)].copy_from_slice(&sb[..sb.len().min(31)]);
-            }
-            buf.extend_from_slice(&slot);
-        }
-        buf.extend_from_slice(&(u32::from(dont_inh)).to_le_bytes());
-    }
-
-    #[test]
-    fn test_parse_dark_db_and_generate_trapflags_dml() {
-        let mut g_scripts = Vec::new();
-        push_script_rec(&mut g_scripts, -1704, &["TrapRelay"], false);
-        push_script_rec(&mut g_scripts, -2120, &["TrapRelay"], false);
-
-        let mut g_tf = Vec::new();
-        g_tf.extend_from_slice(&(-2120i32).to_le_bytes());
-        g_tf.extend_from_slice(&4u32.to_le_bytes());
-        g_tf.extend_from_slice(&2u32.to_le_bytes());
-
-        let gam_bytes = build_mock_dark_db(&[("P$Scripts", &g_scripts), ("P$TrapFlags", &g_tf)]);
-        let gam_db = parse_dark_db(&gam_bytes).expect("gam db");
-
-        // Mission has:
-        // - obj 316: inherits RelayTrap (-1704), local TrapFlags=7 -> T2TrapRelay
-        // - obj 400: local Scripts=["VOSounds", "TrapRelay"], local TrapFlags=9 -> VOSounds + T2TrapRelay
-        // - obj 500: inherits RelayTrap (-1704), NO TrapFlags -> untouched
-        let mut m_tf = Vec::new();
-        for (oid, fl) in [(316i32, 7u32), (400, 9)] {
-            m_tf.extend_from_slice(&oid.to_le_bytes());
-            m_tf.extend_from_slice(&4u32.to_le_bytes());
-            m_tf.extend_from_slice(&fl.to_le_bytes());
-        }
-        let mut m_scripts = Vec::new();
-        push_script_rec(&mut m_scripts, 400, &["VOSounds", "TrapRelay"], false);
-
-        let mut m_mp = Vec::new();
-        for (lid, src, dst) in [(1u32, 316i32, -1704i32), (2, 500, -1704)] {
-            m_mp.extend_from_slice(&lid.to_le_bytes());
-            m_mp.extend_from_slice(&src.to_le_bytes());
-            m_mp.extend_from_slice(&dst.to_le_bytes());
-            m_mp.extend_from_slice(&1u16.to_le_bytes());
-        }
-
-        let mis_bytes = build_mock_dark_db(&[
-            ("P$TrapFlags", &m_tf),
-            ("P$Scripts", &m_scripts),
-            ("L$MetaProp", &m_mp),
-        ]);
-        let mis_db = parse_dark_db(&mis_bytes).expect("mis db");
-
-        let dml = generate_trapflags_dml(&gam_db, &mis_db).expect("generated dml");
-        assert!(dml.contains("+ObjProp 316 \"Scripts\""));
-        assert!(dml.contains("\"Script 0\" \"T2TrapRelay\""));
-        assert!(dml.contains("+ObjProp 400 \"Scripts\""));
-        assert!(dml.contains("\"Script 0\" \"VOSounds\""));
-        assert!(dml.contains("\"Script 1\" \"T2TrapRelay\""));
-        assert!(dml.contains("\"Don't Inherit\" TRUE"));
-        assert!(!dml.contains(" 500 "));
-    }
-
-    #[test]
-    fn test_parse_dark_db_handles_overflowing_record_size() {
-        let mut bad_tf = Vec::new();
-        bad_tf.extend_from_slice(&10i32.to_le_bytes());
-        bad_tf.extend_from_slice(&u32::MAX.to_le_bytes());
-        bad_tf.extend_from_slice(&1u32.to_le_bytes());
-
-        let mut bad_scripts = Vec::new();
-        bad_scripts.extend_from_slice(&10i32.to_le_bytes());
-        bad_scripts.extend_from_slice(&u32::MAX.to_le_bytes());
-
-        let db_bytes = build_mock_dark_db(&[("P$TrapFlags", &bad_tf), ("P$Scripts", &bad_scripts)]);
-        let db = parse_dark_db(&db_bytes).expect("db should parse without wrapping");
-        assert!(db.trap_flags.is_empty());
-        assert!(db.scripts.is_empty());
-    }
-
-    #[test]
-    fn test_generate_trapflags_dml_remaps_direct_t2_traps_without_flags() {
-        let gam_db = DarkDbChunkData::default();
-        let mut m_scripts = Vec::new();
-        push_script_rec(&mut m_scripts, 163, &["TrigQVar"], false);
-        push_script_rec(&mut m_scripts, 228, &["TrapTeleporter"], false);
-        push_script_rec(&mut m_scripts, 300, &["StdButton"], false);
-
-        let mis_bytes = build_mock_dark_db(&[("P$Scripts", &m_scripts)]);
-        let mis_db = parse_dark_db(&mis_bytes).expect("mis db");
-
-        let dml = generate_trapflags_dml(&gam_db, &mis_db).expect("generated dml");
-        assert!(dml.contains("+ObjProp 163 \"Scripts\""));
-        assert!(dml.contains("\"Script 0\" \"T2TrigQVar\""));
-        assert!(dml.contains("+ObjProp 228 \"Scripts\""));
-        assert!(dml.contains("\"Script 0\" \"T2TrapTeleporter\""));
-        assert!(!dml.contains(" 300 "));
     }
 }

@@ -1,18 +1,47 @@
 /// Normalizes source DML1 files for Thief: The Dark Project Remastered:
-/// 1. Converts all line-leading `+Receptron` -> `++Receptron` (prevents engine ILinkQuery lock leak across mission restarts).
+/// 1. Converts line-leading `+Receptron` / `+StimSource` -> `++Receptron` / `++StimSource`.
 /// 2. On `dark.gam.dml`: ensures `#script "squirrel"` is present and removes any `ZombieTypes` `T2FZombieRegen` override so native `ZombieRegen` runs.
 /// 3. On `30_candles_dark.gam.dml`: ensures `#script "nvscript"` is present after `FINGERPRINT { ... }`.
+pub fn ensure_squirrel_directive_lines(lines: &mut Vec<String>) {
+    let has_squirrel = lines
+        .iter()
+        .any(|l| l.trim().eq_ignore_ascii_case("#script \"squirrel\""));
+    if !has_squirrel {
+        if let Some(pos) = lines
+            .iter()
+            .position(|l| l.trim().eq_ignore_ascii_case("DML1"))
+        {
+            lines.insert(pos + 1, String::new());
+            lines.insert(pos + 2, "#script \"squirrel\"".to_string());
+        } else {
+            lines.insert(0, "#script \"squirrel\"".to_string());
+        }
+    }
+}
+
+pub fn ensure_squirrel_directive(raw: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw);
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    ensure_squirrel_directive_lines(&mut lines);
+    let mut out = lines.join(eol);
+    out.push_str(eol);
+    out.into_bytes()
+}
+
 pub fn patch_dml_content(rel_path_lower: &str, raw: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(raw);
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
 
-    // 1. Replace single leading `+Receptron` with `++Receptron`
+    // 1. Replace single leading `+Receptron` / `+StimSource` with `++Receptron` / `++StimSource`
     let mut lines: Vec<String> = text
         .lines()
         .map(|line| {
             let trimmed = line.trim_start();
             let indent = &line[..line.len() - trimmed.len()];
-            if trimmed.starts_with("+Receptron") && !trimmed.starts_with("++Receptron") {
+            if (trimmed.starts_with("+Receptron") && !trimmed.starts_with("++Receptron"))
+                || (trimmed.starts_with("+StimSource") && !trimmed.starts_with("++StimSource"))
+            {
                 format!("{}+{}", indent, trimmed)
             } else {
                 line.to_string()
@@ -22,20 +51,7 @@ pub fn patch_dml_content(rel_path_lower: &str, raw: &[u8]) -> Vec<u8> {
 
     // 2. Patch dark.gam.dml
     if rel_path_lower == "dark.gam.dml" {
-        let has_squirrel = lines
-            .iter()
-            .any(|l| l.trim().eq_ignore_ascii_case("#script \"squirrel\""));
-        if !has_squirrel {
-            if let Some(pos) = lines
-                .iter()
-                .position(|l| l.trim().eq_ignore_ascii_case("DML1"))
-            {
-                lines.insert(pos + 1, String::new());
-                lines.insert(pos + 2, "#script \"squirrel\"".to_string());
-            } else {
-                lines.insert(0, "#script \"squirrel\"".to_string());
-            }
-        }
+        ensure_squirrel_directive_lines(&mut lines);
 
         // Remove any T2FZombieRegen override block on ZombieTypes so native ZombieRegen works
         let joined = lines.join(eol);
@@ -116,5 +132,14 @@ mod tests {
         let res = String::from_utf8(patch_dml_content("dbmods/30_candles_dark.gam.dml", src)).unwrap();
         assert!(res.contains("#script \"nvscript\""));
         assert!(res.contains("++Receptron -1 \"HeatStim\""));
+    }
+
+    #[test]
+    fn test_stimsource_upgrade_and_ensure_squirrel_directive() {
+        let src = b"DML1\n\t+StimSource -1 \"FireStim\"\n{\n}\n";
+        let patched = String::from_utf8(patch_dml_content("custom.gam.dml", src)).unwrap();
+        assert!(patched.contains("\t++StimSource -1 \"FireStim\""));
+        let sq = String::from_utf8(ensure_squirrel_directive(patched.as_bytes())).unwrap();
+        assert!(sq.contains("#script \"squirrel\""));
     }
 }

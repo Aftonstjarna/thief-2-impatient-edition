@@ -1,0 +1,1163 @@
+use crate::builder::{
+    crf_prefix, extract_logo_pcx, filter_and_transform_entries, is_authoring_junk, stage_disk,
+    stage_memory, stage_t2_shared_base, stage_t2fix_layers, write_and_verify_kpf, BuildOptions,
+    RemasterCatalogs, SourceEntry, StagedEntry, VerificationReport,
+};
+use crate::darkdb::{
+    collect_mission_scripts, generate_diff_fix_dml, generate_fm_diff_fix_nut,
+    generate_safe_gam_compat_dml, generate_trapflags_dml, parse_dark_db, DarkDbChunkData,
+};
+use crate::dml::{ensure_squirrel_directive, patch_dml_content};
+use crate::ffmpeg::{convert_movies_parallel, extract_mission_thumbs_only, MovieJob};
+use crate::imgconv::{dds_to_png, make_campaign_image_png, resize_png_to_thumb};
+use crate::overlay::{OVERLAY_MATERIALS, OVERLAY_SCRIPTS};
+use crate::scripts_catalog::{ModuleSupport, ScriptCatalog, ScriptSupport};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use walkdir::WalkDir;
+use zip::ZipArchive;
+
+const FM_DEFAULT_LINES: &[(&str, &str)] = &[
+    ("obj_min", "obj_min -18192"),
+    ("obj_max", "obj_max 8184"),
+    ("max_refs", "max_refs 47740"),
+    ("player_model", "player_model garstd"),
+    ("player_crouch_model", "player_crouch_model garcrh"),
+    ("new_mantle", "new_mantle"),
+    ("small_portal_repel", "small_portal_repel"),
+    ("force_correct_rope_lengths", "force_correct_rope_lengths 1"),
+    ("fogging", "fogging 1"),
+    ("enhanced_sky", "enhanced_sky 1"),
+    ("render_weather", "render_weather 1"),
+    ("sfx_channels", "sfx_channels 48"),
+    ("enhanced_aidetect_trace", "enhanced_aidetect_trace"),
+    ("enhanced_precip_trace", "enhanced_precip_trace"),
+    ("d3d_disp_2d_overlay_alpha", "d3d_disp_2d_overlay_alpha 1"),
+];
+
+const DARK_ROOT_DIRS: &[&str] = &[
+    "bitmap", "books", "camera", "dbmods", "fam", "intrface", "mesh", "motions", "movies", "obj",
+    "pal", "res", "snd", "song", "sq_scripts", "strings", "subtitles",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompatibilityRating {
+    High,
+    Caution,
+    Unsupported,
+}
+
+impl CompatibilityRating {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CompatibilityRating::High => "HIGH (ready to play)",
+            CompatibilityRating::Caution => "CAUTION (review module/warnings)",
+            CompatibilityRating::Unsupported => "UNSUPPORTED (missing scripts/OSMs)",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FmMetadata {
+    pub title: String,
+    pub author: String,
+    pub description: String,
+    pub slug: String,
+    pub missions: Vec<u32>,
+    pub mission_map: Vec<u32>,
+    pub starting_mission: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct FmPreflightReport {
+    pub meta: FmMetadata,
+    pub referenced_gams: BTreeSet<String>,
+    pub custom_gams_in_fm: BTreeSet<String>,
+    pub modules: Vec<(String, ModuleSupport)>,
+    pub bundled_osms: Vec<String>,
+    pub native_scripts: BTreeMap<String, (String, usize)>,
+    pub t2_squirrel_scripts: BTreeMap<String, usize>,
+    pub fm_squirrel_scripts: BTreeMap<String, usize>,
+    pub missing_scripts: BTreeMap<String, usize>,
+    pub dds_count: usize,
+    pub avi_count: usize,
+    pub dml_count: usize,
+    pub has_init_nut: bool,
+    pub trapflags_missions: usize,
+    pub diff_fix_objects: usize,
+    pub native_modules_loaded: usize,
+    pub rating: CompatibilityRating,
+}
+
+impl FmPreflightReport {
+    pub fn format_human(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("FM Title:      {}\n", self.meta.title));
+        out.push_str(&format!("Author:        {}\n", self.meta.author));
+        out.push_str(&format!("Output Slug:   {}.kpf\n", self.meta.slug));
+        out.push_str(&format!("Compatibility: {}\n", self.rating.as_str()));
+        out.push_str(&format!(
+            "Missions:      {:?} (mission_map={:?}, start={})\n",
+            self.meta.missions, self.meta.mission_map, self.meta.starting_mission
+        ));
+        out.push_str(&format!(
+            "Gamesys:       referenced={:?}, bundled={:?}\n",
+            self.referenced_gams, self.custom_gams_in_fm
+        ));
+        out.push_str(&format!(
+            "Assets:        dds={}, avi={}, dml={}, init.nut={}\n",
+            self.dds_count, self.avi_count, self.dml_count, self.has_init_nut
+        ));
+        out.push_str(&format!(
+            "Auto-fixes:    trapflags_missions={}, diff_fix_objects={}\n",
+            self.trapflags_missions, self.diff_fix_objects
+        ));
+        if self.native_modules_loaded == 0 {
+            out.push_str("Note:          Remastered install not detected; native DLL scripts were not checked.\n");
+        }
+        if !self.modules.is_empty() {
+            out.push_str("Script Modules:\n");
+            for (name, sup) in &self.modules {
+                let tag = match sup {
+                    ModuleSupport::Native64 => "native 64-bit DLL",
+                    ModuleSupport::T2SquirrelEmulated => "covered by T2 Squirrel",
+                    ModuleSupport::Unsupported32Bit => "UNSUPPORTED 32-bit OSM",
+                };
+                out.push_str(&format!("  - {} ({})\n", name, tag));
+            }
+        }
+        if !self.bundled_osms.is_empty() {
+            out.push_str(&format!("Bundled .osm:  {:?}\n", self.bundled_osms));
+        }
+        out.push_str(&format!(
+            "Scripts Used:  native={}, t2_squirrel={}, fm_squirrel={}, missing={}\n",
+            self.native_scripts.len(),
+            self.t2_squirrel_scripts.len(),
+            self.fm_squirrel_scripts.len(),
+            self.missing_scripts.len()
+        ));
+        if !self.missing_scripts.is_empty() {
+            out.push_str("Missing Scripts:\n");
+            for (name, cnt) in &self.missing_scripts {
+                out.push_str(&format!("  - {} ({} obj)\n", name, cnt));
+            }
+        }
+        out
+    }
+}
+
+pub struct FmBuildConfig {
+    pub fm_path: PathBuf,
+    pub t2_dir: PathBuf,
+    pub remaster_dir: PathBuf,
+    pub output_kpf: PathBuf,
+    pub ffmpeg_path: Option<PathBuf>,
+    pub options: BuildOptions,
+}
+
+fn is_ignored_fm_entry(low: &str) -> bool {
+    let fname = low.rsplit('/').next().unwrap_or(low);
+    low.starts_with("__macosx/") || fname == ".ds_store" || fname == "thumbs.db"
+}
+
+fn detect_wrapper_prefix(raw_items: &[(String, SourceEntry)]) -> Option<String> {
+    let first = raw_items.first()?;
+    let slash_idx = first.0.find('/')?;
+    let top_orig = &first.0[..slash_idx];
+    let top_low = top_orig.to_ascii_lowercase();
+    if DARK_ROOT_DIRS.contains(&top_low.as_str()) {
+        return None;
+    }
+    let prefix_low = format!("{}/", top_low);
+    if raw_items
+        .iter()
+        .all(|(p, _)| p.to_ascii_lowercase().starts_with(&prefix_low))
+    {
+        Some(format!("{}/", top_orig))
+    } else {
+        None
+    }
+}
+
+fn unpack_crf_from_memory(
+    bytes: &[u8],
+    forced_prefix: Option<&str>,
+    entries: &mut BTreeMap<String, StagedEntry>,
+) -> Result<(), String> {
+    let mut za = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| format!("Invalid inner CRF archive: {}", e))?;
+    for i in 0..za.len() {
+        let mut e = za.by_index(i).map_err(|e| e.to_string())?;
+        if e.is_dir() {
+            continue;
+        }
+        let rel = e.name().replace('\\', "/");
+        let rel = rel.trim_start_matches('/');
+        if rel.is_empty() {
+            continue;
+        }
+        let rel_low = rel.to_ascii_lowercase();
+        let canon = match forced_prefix {
+            Some(pfx) if !rel_low.starts_with(pfx) => format!("{}{}", pfx, rel),
+            _ => rel.to_string(),
+        };
+        let mut buf = Vec::with_capacity(e.size() as usize);
+        std::io::Read::read_to_end(&mut e, &mut buf).map_err(|e| e.to_string())?;
+        stage_memory(entries, canon, buf);
+    }
+    Ok(())
+}
+
+fn expand_fm_inner_crfs(
+    entries: &mut BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> Result<(), String> {
+    let crf_keys: Vec<String> = entries
+        .keys()
+        .filter(|k| k.ends_with(".crf") && (!k.contains('/') || k.starts_with("res/")))
+        .cloned()
+        .collect();
+    for key in crf_keys {
+        let Some(item) = entries.remove(&key) else {
+            continue;
+        };
+        let stem = Path::new(&key)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let pfx = crf_prefix(&stem);
+        let raw = item.src.read_bytes(opened_zips)?;
+        unpack_crf_from_memory(&raw, pfx, entries)?;
+    }
+    Ok(())
+}
+
+fn load_fm_entries(
+    fm_path: &Path,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> Result<BTreeMap<String, StagedEntry>, String> {
+    let mut raw_items: Vec<(String, SourceEntry)> = Vec::new();
+    if fm_path.is_dir() {
+        for dent in WalkDir::new(fm_path).into_iter().flatten() {
+            if !dent.file_type().is_file() {
+                continue;
+            }
+            let Ok(rel) = dent.path().strip_prefix(fm_path) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if is_ignored_fm_entry(&rel_str.to_ascii_lowercase()) {
+                continue;
+            }
+            raw_items.push((rel_str, SourceEntry::Disk(dent.path().to_path_buf())));
+        }
+    } else if fm_path.is_file() {
+        let f = File::open(fm_path).map_err(|e| format!("Open FM {}: {}", fm_path.display(), e))?;
+        let mut za = ZipArchive::new(f).map_err(|e| format!("Invalid FM zip {}: {}", fm_path.display(), e))?;
+        for i in 0..za.len() {
+            let e = za.by_index_raw(i).map_err(|e| e.to_string())?;
+            if e.is_dir() {
+                continue;
+            }
+            let rel = e.name().replace('\\', "/");
+            let rel = rel.trim_start_matches('/').to_string();
+            if rel.is_empty() || is_ignored_fm_entry(&rel.to_ascii_lowercase()) {
+                continue;
+            }
+            raw_items.push((
+                rel,
+                SourceEntry::ZipIdx {
+                    zip_path: fm_path.to_path_buf(),
+                    idx: i,
+                    size: e.size(),
+                    crc: e.crc32(),
+                },
+            ));
+        }
+    } else {
+        return Err(format!("FM path does not exist: {}", fm_path.display()));
+    }
+
+    let strip_len = detect_wrapper_prefix(&raw_items).map(|p| p.len()).unwrap_or(0);
+    let mut entries = BTreeMap::new();
+    for (canon, src) in raw_items {
+        let trimmed = if strip_len > 0 && canon.len() > strip_len {
+            canon[strip_len..].to_string()
+        } else {
+            canon
+        };
+        entries.insert(
+            trimmed.to_ascii_lowercase(),
+            StagedEntry {
+                canon_path: trimmed,
+                src,
+            },
+        );
+    }
+    expand_fm_inner_crfs(&mut entries, opened_zips)?;
+    Ok(entries)
+}
+
+fn parse_mission_num_from_key(low: &str) -> Option<u32> {
+    if low.contains('/') {
+        return None;
+    }
+    low.strip_prefix("miss")?
+        .strip_suffix(".mis")?
+        .parse::<u32>()
+        .ok()
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let low = xml.to_ascii_lowercase();
+    let open_pat = format!("<{}", tag.to_ascii_lowercase());
+    let start_pos = low.find(&open_pat)?;
+    let after_name = &low[start_pos + open_pat.len()..];
+    let gt_rel = after_name.find('>')?;
+    let body_start = start_pos + open_pat.len() + gt_rel + 1;
+    let close_pat = format!("</{}>", tag.to_ascii_lowercase());
+    let end_rel = low[body_start..].find(&close_pat)?;
+    let mut val = xml[body_start..body_start + end_rel].trim().to_string();
+    if val.starts_with("<![CDATA[") && val.ends_with("]]>") {
+        val = val[9..val.len() - 3].trim().to_string();
+    }
+    let unescaped = val
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'");
+    if unescaped.is_empty() {
+        None
+    } else {
+        Some(unescaped)
+    }
+}
+
+fn extract_title_from_titles_str(text: &str, first_miss: u32) -> Option<String> {
+    let target = format!("title_{}:", first_miss);
+    for pat in [target.as_str(), "title_"] {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.to_ascii_lowercase().starts_with(pat) {
+                if let (Some(q1), Some(q2)) = (trimmed.find('"'), trimmed.rfind('"')) {
+                    if q2 > q1 + 1 {
+                        return Some(trimmed[q1 + 1..q2].trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_skipped_missions(text: &str) -> BTreeSet<u32> {
+    let mut skipped = BTreeSet::new();
+    for line in text.lines() {
+        let low = line.trim().to_ascii_lowercase();
+        let Some(rest) = low.strip_prefix("miss_") else {
+            continue;
+        };
+        let Some((num_s, val)) = rest.split_once(':') else {
+            continue;
+        };
+        if val.contains("skip") {
+            if let Ok(m) = num_s.trim().parse::<u32>() {
+                skipped.insert(m);
+            }
+        }
+    }
+    skipped
+}
+
+fn prettify_stem(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Thief 2 FM");
+    stem.replace('_', " ")
+}
+
+fn slugify(title: &str) -> String {
+    let mut out = String::new();
+    let mut prev_us = true;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "thief2_fm".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn parse_fm_cfg_missions(cfg_txt: &str) -> (Option<u32>, Vec<u32>) {
+    let mut start = None;
+    let mut map = Vec::new();
+    for line in cfg_txt.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(k) = parts.next() else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("starting_mission") {
+            start = parts.next().and_then(|v| v.parse::<u32>().ok());
+        } else if k.eq_ignore_ascii_case("mission_map") {
+            map = parts.filter_map(|v| v.parse::<u32>().ok()).collect();
+        }
+    }
+    (start, map)
+}
+
+fn extract_fm_metadata(
+    fm_path: &Path,
+    entries: &BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> FmMetadata {
+    let mut missions: Vec<u32> = entries
+        .keys()
+        .filter_map(|k| parse_mission_num_from_key(k))
+        .collect();
+    missions.sort_unstable();
+    missions.dedup();
+
+    let mut title = None;
+    let mut author = None;
+    let mut description = None;
+
+    if let Some(fminfo) = entries
+        .get("fminfo.xml")
+        .and_then(|e| e.src.read_bytes(opened_zips).ok())
+    {
+        let xml = String::from_utf8_lossy(&fminfo);
+        title = extract_xml_tag(&xml, "Name");
+        author = extract_xml_tag(&xml, "Author");
+        description = extract_xml_tag(&xml, "Description");
+    }
+
+    if title.is_none() {
+        let first_m = missions.first().copied().unwrap_or(1);
+        for cand in ["strings/english/titles.str", "strings/titles.str"] {
+            if let Some(bytes) = entries.get(cand).and_then(|e| e.src.read_bytes(opened_zips).ok()) {
+                let txt = String::from_utf8_lossy(&bytes);
+                if let Some(t) = extract_title_from_titles_str(&txt, first_m) {
+                    title = Some(t);
+                    break;
+                }
+            }
+        }
+    }
+
+    let final_title = title.unwrap_or_else(|| prettify_stem(fm_path));
+    let final_author = author.unwrap_or_else(|| "Unknown Author".to_string());
+    let final_desc = description
+        .unwrap_or_else(|| format!("{} converted for Thief: The Dark Project Remastered.", final_title));
+    let slug = slugify(&final_title);
+
+    let skipped = ["strings/english/missflag.str", "strings/missflag.str"]
+        .iter()
+        .filter_map(|k| entries.get(*k))
+        .filter_map(|e| e.src.read_bytes(opened_zips).ok())
+        .fold(BTreeSet::new(), |mut acc, b| {
+            acc.extend(parse_skipped_missions(&String::from_utf8_lossy(&b)));
+            acc
+        });
+
+    let cfg_txt = entries
+        .get("fm.cfg")
+        .and_then(|e| e.src.read_bytes(opened_zips).ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let (cfg_start, cfg_map) = cfg_txt
+        .as_deref()
+        .map(parse_fm_cfg_missions)
+        .unwrap_or((None, Vec::new()));
+
+    let mut mission_map: Vec<u32> = if !cfg_map.is_empty() {
+        cfg_map
+    } else {
+        missions
+            .iter()
+            .copied()
+            .filter(|m| !skipped.contains(m))
+            .collect()
+    };
+    if mission_map.is_empty() {
+        mission_map = missions.clone();
+    }
+    let starting_mission = cfg_start
+        .or_else(|| mission_map.first().copied())
+        .or_else(|| missions.first().copied())
+        .unwrap_or(1);
+
+    FmMetadata {
+        title: final_title,
+        author: final_author,
+        description: final_desc,
+        slug,
+        missions,
+        mission_map,
+        starting_mission,
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn build_campaigninfo_json(meta: &FmMetadata) -> Vec<u8> {
+    format!(
+        "{{\n\t\"title\": \"{}\",\n\t\"version\": \"1.0\",\n\t\"description\": {{\n\t\t\"en\": \"{}\"\n\t}},\n\t\"author\": \"{}\",\n\t\"mod_hd\": \"\",\n\t\"requirements\": []\n}}\n",
+        escape_json_str(&meta.title),
+        escape_json_str(&meta.description),
+        escape_json_str(&meta.author),
+    )
+    .into_bytes()
+}
+
+fn build_fm_cfg(existing: Option<&str>, meta: &FmMetadata) -> Vec<u8> {
+    let mut existing_keys = BTreeSet::new();
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(txt) = existing {
+        for line in txt.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with(';') {
+                if let Some(k) = trimmed.split_whitespace().next() {
+                    existing_keys.insert(k.to_ascii_lowercase());
+                }
+            }
+            lines.push(line.to_string());
+        }
+    }
+
+    if !existing_keys.contains("starting_mission") {
+        lines.push(format!("starting_mission {}", meta.starting_mission));
+    }
+    if !existing_keys.contains("mission_map") && !meta.mission_map.is_empty() {
+        let nums: Vec<String> = meta.mission_map.iter().map(ToString::to_string).collect();
+        lines.push(format!("mission_map {}", nums.join(" ")));
+    }
+    for &(key, default_line) in FM_DEFAULT_LINES {
+        if !existing_keys.contains(key) {
+            lines.push(default_line.to_string());
+        }
+    }
+
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n");
+    out.into_bytes()
+}
+
+fn read_fm_squirrel_sources(
+    entries: &BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, v) in entries {
+        if k.starts_with("sq_scripts/") && k.ends_with(".nut") {
+            if let Ok(b) = v.src.read_bytes(opened_zips) {
+                out.push(String::from_utf8_lossy(&b).into_owned());
+            }
+        }
+    }
+    out
+}
+
+fn parse_fm_gams(
+    entries: &BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> HashMap<String, DarkDbChunkData> {
+    let mut gams = HashMap::new();
+    for (k, v) in entries {
+        if !k.contains('/') && k.ends_with(".gam") {
+            if let Ok(b) = v.src.read_bytes(opened_zips) {
+                if let Some(db) = parse_dark_db(&b) {
+                    gams.insert(k.clone(), db);
+                }
+            }
+        }
+    }
+    gams
+}
+
+pub fn scan_fm(fm_path: &Path, remaster_dir: Option<&Path>) -> Result<FmPreflightReport, String> {
+    let mut opened_zips = HashMap::new();
+    let entries = load_fm_entries(fm_path, &mut opened_zips)?;
+    let meta = extract_fm_metadata(fm_path, &entries, &mut opened_zips);
+    let fm_nuts = read_fm_squirrel_sources(&entries, &mut opened_zips);
+    let catalog = ScriptCatalog::load(remaster_dir, &fm_nuts);
+
+    let gams = parse_fm_gams(&entries, &mut opened_zips);
+    let custom_gams_in_fm: BTreeSet<String> = gams.keys().cloned().collect();
+
+    let mut referenced_gams = BTreeSet::new();
+    let mut seen_modules: BTreeMap<String, String> = BTreeMap::new();
+    let mut script_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut trapflags_missions = 0usize;
+    let mut diff_fix_objects = 0usize;
+
+    for &m in &meta.missions {
+        let mkey = format!("miss{}.mis", m);
+        let Some(bytes) = entries.get(&mkey).and_then(|e| e.src.read_bytes(&mut opened_zips).ok()) else {
+            continue;
+        };
+        let Some(mis_db) = parse_dark_db(&bytes) else {
+            continue;
+        };
+        let gam_name = mis_db.gam_file.clone().unwrap_or_else(|| "dark.gam".to_string());
+        referenced_gams.insert(gam_name.clone());
+        let gam_db = gams.get(&gam_name).or_else(|| gams.get("dark.gam"));
+
+        for mname in &mis_db.scr_modules {
+            seen_modules
+                .entry(mname.to_ascii_lowercase())
+                .or_insert_with(|| mname.clone());
+        }
+        for (sname, cnt) in collect_mission_scripts(gam_db, &mis_db) {
+            *script_counts.entry(sname).or_insert(0) += cnt;
+        }
+        if gam_db.is_some_and(|g| generate_trapflags_dml(g, &mis_db).is_some())
+            || (!mis_db.scripts.is_empty()
+                && generate_trapflags_dml(&DarkDbChunkData::default(), &mis_db).is_some())
+        {
+            trapflags_missions += 1;
+        }
+        diff_fix_objects += mis_db.diff_destroy.len() + mis_db.diff_permit.len();
+    }
+
+    let bundled_osms: Vec<String> = entries
+        .keys()
+        .filter(|k| k.ends_with(".osm"))
+        .cloned()
+        .collect();
+    for osm in &bundled_osms {
+        let stem = Path::new(osm)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(osm)
+            .to_string();
+        seen_modules
+            .entry(stem.to_ascii_lowercase())
+            .or_insert(stem);
+    }
+
+    let modules: Vec<(String, ModuleSupport)> = seen_modules
+        .into_values()
+        .map(|name| {
+            let sup = catalog.classify_module(&name);
+            (name, sup)
+        })
+        .collect();
+
+    let mut native_scripts = BTreeMap::new();
+    let mut t2_squirrel_scripts = BTreeMap::new();
+    let mut fm_squirrel_scripts = BTreeMap::new();
+    let mut missing_scripts = BTreeMap::new();
+    for (name, cnt) in script_counts {
+        match catalog.classify_script(&name) {
+            ScriptSupport::Native(mod_name) => {
+                native_scripts.insert(name, (mod_name, cnt));
+            }
+            ScriptSupport::T2Squirrel => {
+                t2_squirrel_scripts.insert(name, cnt);
+            }
+            ScriptSupport::FmSquirrel => {
+                fm_squirrel_scripts.insert(name, cnt);
+            }
+            ScriptSupport::Missing => {
+                missing_scripts.insert(name, cnt);
+            }
+        }
+    }
+
+    let dds_count = entries.keys().filter(|k| k.ends_with(".dds")).count();
+    let avi_count = entries.keys().filter(|k| k.ends_with(".avi")).count();
+    let dml_count = entries.keys().filter(|k| k.ends_with(".dml")).count();
+    let has_init_nut = entries.contains_key("sq_scripts/init.nut");
+    let has_unsupported_mod = modules
+        .iter()
+        .any(|(_, s)| *s == ModuleSupport::Unsupported32Bit);
+
+    let rating = if meta.missions.is_empty() || !missing_scripts.is_empty() {
+        CompatibilityRating::Unsupported
+    } else if has_unsupported_mod {
+        CompatibilityRating::Caution
+    } else {
+        CompatibilityRating::High
+    };
+
+    Ok(FmPreflightReport {
+        meta,
+        referenced_gams,
+        custom_gams_in_fm,
+        modules,
+        bundled_osms,
+        native_scripts,
+        t2_squirrel_scripts,
+        fm_squirrel_scripts,
+        missing_scripts,
+        dds_count,
+        avi_count,
+        dml_count,
+        has_init_nut,
+        trapflags_missions,
+        diff_fix_objects,
+        native_modules_loaded: catalog.native_module_count(),
+        rating,
+    })
+}
+
+struct FmOverlayResult {
+    avi_entries: Vec<StagedEntry>,
+    fm_logo_pcx: Option<Vec<u8>>,
+    fm_cfg_text: Option<String>,
+}
+
+fn apply_fm_overlay(
+    fm_entries: BTreeMap<String, StagedEntry>,
+    filtered: &mut BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> Result<FmOverlayResult, String> {
+    let mut avi_entries = Vec::new();
+    let mut fm_logo_pcx = extract_logo_pcx(&fm_entries, opened_zips);
+    let mut fm_cfg_text = None;
+
+    for (low, item) in fm_entries {
+        if low.ends_with(".osm") || is_authoring_junk(&low) {
+            continue;
+        }
+        if low == "fm.cfg" {
+            if let Ok(b) = item.src.read_bytes(opened_zips) {
+                fm_cfg_text = Some(String::from_utf8_lossy(&b).into_owned());
+            }
+            continue;
+        }
+        if low == "sq_scripts/init.nut" {
+            let bytes = item.src.read_bytes(opened_zips)?;
+            stage_memory(filtered, "sq_scripts/fm_init.nut", bytes);
+            continue;
+        }
+        if low.ends_with(".dds") {
+            let raw = item.src.read_bytes(opened_zips)?;
+            let png = dds_to_png(&raw)?;
+            let new_canon = format!("{}.png", &item.canon_path[..item.canon_path.len() - 4]);
+            stage_memory(filtered, new_canon, png);
+            continue;
+        }
+        if low.ends_with(".dml") {
+            let raw = item.src.read_bytes(opened_zips)?;
+            let patched = patch_dml_content(&low, &raw);
+            stage_memory(filtered, item.canon_path, patched);
+            continue;
+        }
+        if low.ends_with(".avi") {
+            avi_entries.push(item);
+            continue;
+        }
+        if fm_logo_pcx.is_none() && low == "intrface/main_1.pcx" {
+            fm_logo_pcx = item.src.read_bytes(opened_zips).ok();
+        }
+        filtered.insert(low, item);
+    }
+
+    Ok(FmOverlayResult {
+        avi_entries,
+        fm_logo_pcx,
+        fm_cfg_text,
+    })
+}
+
+fn stage_fm_movies<F: FnMut(f32, &str) + Send>(
+    avi_entries: Vec<StagedEntry>,
+    cfg: &FmBuildConfig,
+    missions: &[u32],
+    work_tmp_dir: &Path,
+    filtered: &mut BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+    on_progress: &mut F,
+) -> Result<HashMap<u32, Vec<u8>>, String> {
+    if avi_entries.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let avi_dir = work_tmp_dir.join("fm_avi");
+    fs::create_dir_all(&avi_dir).map_err(|e| e.to_string())?;
+
+    let mut jobs = Vec::new();
+    for item in avi_entries {
+        let fname = Path::new(&item.canon_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("movie.avi");
+        let stem_low = Path::new(fname)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("movie")
+            .to_ascii_lowercase();
+        let disk_avi = avi_dir.join(format!("{}.avi", stem_low));
+        let bytes = item.src.read_bytes(opened_zips)?;
+        fs::write(&disk_avi, bytes).map_err(|e| e.to_string())?;
+        let thumb_m = stem_low
+            .strip_prefix('b')
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|n| missions.contains(n));
+        jobs.push(MovieJob {
+            stem_low,
+            avi_path: disk_avi,
+            extract_thumb_miss: thumb_m,
+        });
+    }
+
+    if cfg.options.skip_movies {
+        let thumbs = cfg
+            .ffmpeg_path
+            .as_deref()
+            .map(|ff| extract_mission_thumbs_only(ff, &avi_dir, work_tmp_dir, missions))
+            .unwrap_or_default();
+        return Ok(thumbs);
+    }
+
+    let ff = cfg.ffmpeg_path.as_deref().ok_or_else(|| {
+        "ffmpeg is required to convert FM .avi cutscenes (or pass --skip-movies)".to_string()
+    })?;
+    on_progress(0.45, &format!("Converting {} FM AVI movies to WEBM...", jobs.len()));
+    let cb_mtx = Mutex::new(on_progress);
+    let results = convert_movies_parallel(ff, jobs, work_tmp_dir, |done, tot, stem| {
+        let frac = 0.45 + 0.25 * (done as f32 / tot.max(1) as f32);
+        (cb_mtx.lock().unwrap())(frac, &format!("Converted FM movie {}/{}: {}.webm", done, tot, stem));
+    })?;
+
+    let mut thumbs = HashMap::new();
+    for mr in results {
+        if let Some((m, png)) = mr.thumb_png {
+            thumbs.insert(m, png);
+        }
+        stage_disk(filtered, mr.kpf_webm_path, mr.webm_disk_path);
+    }
+    Ok(thumbs)
+}
+
+fn inject_fm_compat_overlays(
+    meta: &FmMetadata,
+    report: &FmPreflightReport,
+    filtered: &mut BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) {
+    let mut gams: HashMap<String, DarkDbChunkData> = HashMap::new();
+    let mut gam_names: BTreeSet<String> = report.referenced_gams.clone();
+    gam_names.insert("dark.gam".to_string());
+
+    for gname in &gam_names {
+        if let Some(db) = filtered
+            .get(gname)
+            .and_then(|e| e.src.read_bytes(opened_zips).ok())
+            .and_then(|b| parse_dark_db(&b))
+        {
+            gams.insert(gname.clone(), db);
+        }
+    }
+
+    for gname in &gam_names {
+        let dml_key = format!("{}.dml", gname);
+        let updated = filtered
+            .get(&dml_key)
+            .and_then(|e| e.src.read_bytes(opened_zips).ok())
+            .map(|b| ensure_squirrel_directive(&b))
+            .unwrap_or_else(|| b"DML1\r\n\r\n#script \"squirrel\"\r\n".to_vec());
+        stage_memory(filtered, dml_key, updated);
+
+        if let Some(gam_db) = gams.get(gname) {
+            if let Some(compat) = generate_safe_gam_compat_dml(gam_db) {
+                stage_memory(
+                    filtered,
+                    format!("dbmods/{}/99_t2_compat_fix.dml", gname),
+                    compat.into_bytes(),
+                );
+            }
+        }
+    }
+
+    let mut mission_diffs = BTreeMap::new();
+    for &m in &meta.missions {
+        let mkey = format!("miss{}.mis", m);
+        let Some(mis_db) = filtered
+            .get(&mkey)
+            .and_then(|e| e.src.read_bytes(opened_zips).ok())
+            .and_then(|b| parse_dark_db(&b))
+        else {
+            continue;
+        };
+        let gam_name = mis_db.gam_file.as_deref().unwrap_or("dark.gam");
+        let empty_gam = DarkDbChunkData::default();
+        let gam_db = gams.get(gam_name).or_else(|| gams.get("dark.gam")).unwrap_or(&empty_gam);
+
+        if let Some(tf_dml) = generate_trapflags_dml(gam_db, &mis_db) {
+            stage_memory(
+                filtered,
+                format!("dbmods/{}/92_fix_trapflags.dml", mkey),
+                tf_dml.into_bytes(),
+            );
+        }
+        let mis_id = format!("miss{}", m);
+        if let Some(df_dml) = generate_diff_fix_dml(&mis_id, &mis_db) {
+            stage_memory(
+                filtered,
+                format!("dbmods/{}/90_fix_diffdestr.dml", mkey),
+                df_dml.into_bytes(),
+            );
+            mission_diffs.insert(mis_id, (mis_db.diff_destroy, mis_db.diff_permit));
+        }
+    }
+
+    for ov in OVERLAY_SCRIPTS {
+        if ov.kpf_path.eq_ignore_ascii_case("sq_scripts/T2_DiffFix.nut") {
+            let nut = generate_fm_diff_fix_nut(&mission_diffs);
+            stage_memory(filtered, ov.kpf_path, nut.into_bytes());
+        } else {
+            stage_memory(filtered, ov.kpf_path, ov.bytes.to_vec());
+        }
+    }
+    for mat in OVERLAY_MATERIALS {
+        if !filtered.contains_key(&mat.kpf_path.to_ascii_lowercase()) {
+            stage_memory(filtered, mat.kpf_path, mat.bytes.to_vec());
+        }
+    }
+}
+
+pub fn build_fm_kpf<F: FnMut(f32, &str) + Send>(
+    cfg: &FmBuildConfig,
+    mut on_progress: F,
+) -> Result<(FmPreflightReport, VerificationReport), String> {
+    on_progress(0.02, "Running FM script & asset preflight scan...");
+    let report = scan_fm(&cfg.fm_path, Some(&cfg.remaster_dir))?;
+    if report.meta.missions.is_empty() {
+        return Err(format!("No miss*.mis files found in FM {}", cfg.fm_path.display()));
+    }
+
+    on_progress(0.08, "Indexing Remaster archives & Thief II base assets...");
+    let cats = RemasterCatalogs::load(&cfg.remaster_dir);
+    let mut base_entries = BTreeMap::new();
+    stage_t2_shared_base(&cfg.t2_dir, &mut base_entries)?;
+    if cfg.options.include_t2fix {
+        stage_t2fix_layers(&cfg.t2_dir, &mut base_entries, false);
+    }
+
+    let mut opened_zips: HashMap<PathBuf, ZipArchive<File>> = HashMap::new();
+    let base_logo_pcx = extract_logo_pcx(&base_entries, &mut opened_zips);
+    let mut filtered =
+        filter_and_transform_entries(base_entries, &cfg.options, &cats, &mut opened_zips, false)?;
+
+    on_progress(0.25, "Overlaying FM assets, converting DDS textures & DML patches...");
+    let fm_entries = load_fm_entries(&cfg.fm_path, &mut opened_zips)?;
+    let FmOverlayResult {
+        avi_entries,
+        fm_logo_pcx,
+        fm_cfg_text,
+    } = apply_fm_overlay(fm_entries, &mut filtered, &mut opened_zips)?;
+
+    let work_tmp_dir = cfg
+        .output_kpf
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".t2_fm_installer_work");
+    let _ = fs::remove_dir_all(&work_tmp_dir);
+
+    let mut thumbs = stage_fm_movies(
+        avi_entries,
+        cfg,
+        &report.meta.missions,
+        &work_tmp_dir,
+        &mut filtered,
+        &mut opened_zips,
+        &mut on_progress,
+    )?;
+
+    on_progress(0.72, "Generating FM artwork, metadata, and compatibility patches...");
+    if !filtered.contains_key("campaignimage.png") {
+        let camp_png = make_campaign_image_png(fm_logo_pcx.as_deref().or(base_logo_pcx.as_deref()))?;
+        for &m in &report.meta.missions {
+            let thumb_key = format!("menu/miss/miss{}.png", m);
+            if !filtered.contains_key(&thumb_key) {
+                let b = match thumbs.remove(&m) {
+                    Some(png) => png,
+                    None => resize_png_to_thumb(&camp_png, false)?,
+                };
+                stage_memory(&mut filtered, thumb_key, b);
+            }
+        }
+        stage_memory(&mut filtered, "campaignimage.png", camp_png);
+    }
+
+    if !filtered.contains_key("campaigninfo.json") {
+        stage_memory(
+            &mut filtered,
+            "campaigninfo.json",
+            build_campaigninfo_json(&report.meta),
+        );
+    }
+    stage_memory(
+        &mut filtered,
+        "fm.cfg",
+        build_fm_cfg(fm_cfg_text.as_deref(), &report.meta),
+    );
+
+    inject_fm_compat_overlays(&report.meta, &report, &mut filtered, &mut opened_zips);
+
+    let verify_rep =
+        write_and_verify_kpf(&cfg.output_kpf, &work_tmp_dir, filtered, opened_zips, &mut on_progress)?;
+    Ok((report, verify_rep))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    fn build_minimal_db(chunks: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = vec![0u8; 4];
+        let mut toc = Vec::new();
+        for &(name, payload) in chunks {
+            let coff = buf.len() as u32;
+            buf.extend_from_slice(&[0u8; 24]);
+            buf.extend_from_slice(payload);
+            let mut rn = [0u8; 12];
+            let nb = name.as_bytes();
+            rn[..nb.len().min(12)].copy_from_slice(&nb[..nb.len().min(12)]);
+            toc.push((rn, coff, payload.len() as u32));
+        }
+        let toc_off = buf.len() as u32;
+        buf[0..4].copy_from_slice(&toc_off.to_le_bytes());
+        buf.extend_from_slice(&(toc.len() as u32).to_le_bytes());
+        for (rn, off, len) in toc {
+            buf.extend_from_slice(&rn);
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&len.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn test_scan_and_build_wrapped_zip_fm() {
+        let tmp = std::env::temp_dir().join("t2_fm_unit_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let t2 = tmp.join("t2");
+        let rem = tmp.join("remaster");
+        fs::create_dir_all(t2.join("RES")).unwrap();
+        fs::create_dir_all(rem.join("fms")).unwrap();
+
+        fs::write(t2.join("dark.gam"), build_minimal_db(&[])).unwrap();
+        fs::write(t2.join("miss1.mis"), build_minimal_db(&[])).unwrap();
+        for rp in ["thief.kpf", "thiefee.kpf"] {
+            ZipWriter::new(File::create(rem.join(rp)).unwrap())
+                .finish()
+                .unwrap();
+        }
+        fs::write(rem.join("Thief1Remastered.exe"), b"MZ").unwrap();
+
+        // Build a mock FM zip inside an outer wrapper folder `cool_fm/`
+        let fm_zip = tmp.join("Cool_FM_v1.zip");
+        let mut m_scripts = Vec::new();
+        m_scripts.extend_from_slice(&101i32.to_le_bytes());
+        m_scripts.extend_from_slice(&132u32.to_le_bytes());
+        let mut s0 = [0u8; 32];
+        s0[..9].copy_from_slice(b"TrapRelay");
+        m_scripts.extend_from_slice(&s0);
+        m_scripts.extend_from_slice(&[0u8; 96 + 4]);
+
+        let mut m_tf = Vec::new();
+        m_tf.extend_from_slice(&101i32.to_le_bytes());
+        m_tf.extend_from_slice(&4u32.to_le_bytes());
+        m_tf.extend_from_slice(&1u32.to_le_bytes());
+
+        let mut m_dd = Vec::new();
+        m_dd.extend_from_slice(&55i32.to_le_bytes());
+        m_dd.extend_from_slice(&4u32.to_le_bytes());
+        m_dd.extend_from_slice(&2u32.to_le_bytes());
+
+        let mis_bytes = build_minimal_db(&[
+            ("P$Scripts", &m_scripts),
+            ("P$TrapFlags", &m_tf),
+            ("P$DiffDestr", &m_dd),
+        ]);
+
+        {
+            let mut zw = ZipWriter::new(File::create(&fm_zip).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("cool_fm/fminfo.xml", opts).unwrap();
+            zw.write_all(b"<FMInfo><Name>Shadow Clock</Name><Author>Garrett &amp; Co</Author></FMInfo>").unwrap();
+            zw.start_file("cool_fm/miss20.mis", opts).unwrap();
+            zw.write_all(&mis_bytes).unwrap();
+            zw.start_file("cool_fm/sq_scripts/init.nut", opts).unwrap();
+            zw.write_all(b"class FmInitScript extends SqRootScript {}\n").unwrap();
+            zw.start_file("cool_fm/miss20.mis.dml", opts).unwrap();
+            zw.write_all(b"DML1\r\n+Receptron 1 \"FireStim\"\r\n{\r\n}\r\n").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let scan = scan_fm(&fm_zip, Some(&rem)).unwrap();
+        assert_eq!(scan.meta.title, "Shadow Clock");
+        assert_eq!(scan.meta.author, "Garrett & Co");
+        assert_eq!(scan.meta.slug, "shadow_clock");
+        assert_eq!(scan.meta.missions, vec![20]);
+        assert_eq!(scan.rating, CompatibilityRating::High);
+        assert!(scan.has_init_nut);
+        assert_eq!(scan.trapflags_missions, 1);
+        assert_eq!(scan.diff_fix_objects, 1);
+
+        let out_kpf = rem.join("fms/shadow_clock.kpf");
+        let cfg = FmBuildConfig {
+            fm_path: fm_zip,
+            t2_dir: t2,
+            remaster_dir: rem,
+            output_kpf: out_kpf.clone(),
+            ffmpeg_path: None,
+            options: BuildOptions {
+                skip_movies: true,
+                ..BuildOptions::default()
+            },
+        };
+        let (_rep, ver) = build_fm_kpf(&cfg, |_, _| {}).expect("build_fm_kpf");
+        assert!(ver.is_ok());
+        assert!(!ver.has_init_nut);
+
+        let za = ZipArchive::new(File::open(&out_kpf).unwrap()).unwrap();
+        let names: Vec<String> = (0..za.len())
+            .map(|i| za.name_for_index(i).unwrap().to_string())
+            .collect();
+        assert!(names.contains(&"miss20.mis".to_string()));
+        assert!(!names.contains(&"miss1.mis".to_string()));
+        assert!(names.contains(&"sq_scripts/fm_init.nut".to_string()));
+        assert!(names.contains(&"dbmods/miss20.mis/92_fix_trapflags.dml".to_string()));
+        assert!(names.contains(&"dbmods/miss20.mis/90_fix_diffdestr.dml".to_string()));
+        assert!(names.contains(&"menu/miss/miss20.png".to_string()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
