@@ -9,15 +9,27 @@ use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+enum PickerTarget {
+    T2Dir,
+    RemasterDir,
+    FfmpegFile,
+    FmZip,
+    FmDir,
+    ScriptPackFile,
+    ScriptPackDir,
+}
+
 enum WorkerEvent {
     Progress(f32, String),
     FfmpegDownloaded(PathBuf),
+    PickerFinished(PickerTarget, Option<PathBuf>),
     Done(String),
     Error(String),
 }
 
 struct SharedState {
     busy: bool,
+    dialog_open: bool,
     progress: f32,
     logs: Vec<String>,
     events: Vec<WorkerEvent>,
@@ -89,6 +101,7 @@ impl InstallerApp {
             options: BuildOptions::default(),
             shared: Arc::new(Mutex::new(SharedState {
                 busy: false,
+                dialog_open: false,
                 progress: 0.0,
                 logs: Vec::new(),
                 events: Vec::new(),
@@ -144,6 +157,66 @@ impl InstallerApp {
     fn push_event(shared: &Arc<Mutex<SharedState>>, ctx: &egui::Context, ev: WorkerEvent) {
         shared.lock().unwrap().events.push(ev);
         ctx.request_repaint();
+    }
+
+    fn run_file_dialog(target: &PickerTarget) -> Option<PathBuf> {
+        std::panic::catch_unwind(|| match target {
+            PickerTarget::T2Dir
+            | PickerTarget::RemasterDir
+            | PickerTarget::FmDir
+            | PickerTarget::ScriptPackDir => rfd::FileDialog::new().pick_folder(),
+            PickerTarget::FfmpegFile | PickerTarget::ScriptPackFile => {
+                rfd::FileDialog::new().pick_file()
+            }
+            PickerTarget::FmZip => rfd::FileDialog::new()
+                .add_filter("FM archive", &["zip"])
+                .pick_file(),
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn open_picker(&self, ctx: egui::Context, target: PickerTarget) {
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.busy || s.dialog_open {
+                return;
+            }
+            s.dialog_open = true;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let shared = Arc::clone(&self.shared);
+            std::thread::spawn(move || {
+                let picked = Self::run_file_dialog(&target);
+                Self::push_event(&shared, &ctx, WorkerEvent::PickerFinished(target, picked));
+            });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let picked = Self::run_file_dialog(&target);
+            Self::push_event(&self.shared, &ctx, WorkerEvent::PickerFinished(target, picked));
+        }
+    }
+
+    fn apply_picker_result(&mut self, target: PickerTarget, picked: Option<PathBuf>) -> bool {
+        let Some(path) = picked else {
+            return false;
+        };
+        let path_str = path.to_string_lossy().into_owned();
+        match target {
+            PickerTarget::T2Dir => self.t2_path = path_str,
+            PickerTarget::RemasterDir => self.remaster_path = path_str,
+            PickerTarget::FfmpegFile => self.ffmpeg_path = path_str,
+            PickerTarget::FmZip | PickerTarget::FmDir => self.fm_path = path_str,
+            PickerTarget::ScriptPackFile | PickerTarget::ScriptPackDir => {
+                if !self.script_packs.contains(&path) {
+                    self.script_packs.push(path);
+                }
+                return false;
+            }
+        }
+        true
     }
 
     fn start_ffmpeg_download(&self, ctx: egui::Context) {
@@ -339,26 +412,36 @@ impl InstallerApp {
 
     fn drain_worker_events(&mut self) -> bool {
         let mut need_refresh = false;
-        let mut s = self.shared.lock().unwrap();
-        let evs = std::mem::take(&mut s.events);
+        let evs = {
+            let mut s = self.shared.lock().unwrap();
+            std::mem::take(&mut s.events)
+        };
         for ev in evs {
             match ev {
                 WorkerEvent::Progress(p, m) => {
+                    let mut s = self.shared.lock().unwrap();
                     s.progress = p;
                     s.logs.push(m);
                 }
                 WorkerEvent::FfmpegDownloaded(p) => {
                     self.ffmpeg_path = p.to_string_lossy().into_owned();
+                    let mut s = self.shared.lock().unwrap();
                     s.logs.push(format!("ffmpeg ready: {}", self.ffmpeg_path));
                     s.busy = false;
                     need_refresh = true;
                 }
+                WorkerEvent::PickerFinished(target, picked) => {
+                    self.shared.lock().unwrap().dialog_open = false;
+                    need_refresh |= self.apply_picker_result(target, picked);
+                }
                 WorkerEvent::Done(m) => {
+                    let mut s = self.shared.lock().unwrap();
                     s.progress = 1.0;
                     s.logs.push(m);
                     s.busy = false;
                 }
                 WorkerEvent::Error(e) => {
+                    let mut s = self.shared.lock().unwrap();
                     s.logs.push(format!("Error: {}", e));
                     s.busy = false;
                 }
@@ -373,18 +456,13 @@ impl InstallerApp {
         path: &mut String,
         valid: bool,
         status_text: &str,
-        busy: bool,
-    ) -> bool {
+        locked: bool,
+    ) -> (bool, bool) {
         ui.label(label);
-        let mut changed = ui
-            .add_enabled(!busy, egui::TextEdit::singleline(path).desired_width(420.0))
+        let changed = ui
+            .add_enabled(!locked, egui::TextEdit::singleline(path).desired_width(420.0))
             .changed();
-        if ui.add_enabled(!busy, egui::Button::new("Browse...")).clicked() {
-            if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                *path = p.to_string_lossy().into_owned();
-                changed = true;
-            }
-        }
+        let browse_clicked = ui.add_enabled(!locked, egui::Button::new("Browse...")).clicked();
         ui.end_row();
 
         ui.label("");
@@ -397,34 +475,29 @@ impl InstallerApp {
         }
         ui.label("");
         ui.end_row();
-        changed
+        (changed, browse_clicked)
     }
 
-    fn render_fm_picker(&mut self, ui: &mut egui::Ui, busy: bool) {
+    fn render_fm_picker(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, locked: bool) {
         let mut fm_changed = false;
+        let mut pick_target = None;
         ui.horizontal(|ui| {
             ui.label("FM Zip or Folder:");
             fm_changed |= ui
-                .add_enabled(!busy, egui::TextEdit::singleline(&mut self.fm_path).desired_width(340.0))
+                .add_enabled(!locked, egui::TextEdit::singleline(&mut self.fm_path).desired_width(340.0))
                 .changed();
-            if ui.add_enabled(!busy, egui::Button::new("Zip...")).clicked() {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("FM archive", &["zip"])
-                    .pick_file()
-                {
-                    self.fm_path = p.to_string_lossy().into_owned();
-                    fm_changed = true;
-                }
+            if ui.add_enabled(!locked, egui::Button::new("Zip...")).clicked() {
+                pick_target = Some(PickerTarget::FmZip);
             }
-            if ui.add_enabled(!busy, egui::Button::new("Folder...")).clicked() {
-                if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                    self.fm_path = p.to_string_lossy().into_owned();
-                    fm_changed = true;
-                }
+            if ui.add_enabled(!locked, egui::Button::new("Folder...")).clicked() {
+                pick_target = Some(PickerTarget::FmDir);
             }
         });
         if fm_changed {
             self.refresh_fm_status();
+        }
+        if let Some(target) = pick_target {
+            self.open_picker(ctx.clone(), target);
         }
         if self.fm_valid {
             ui.weak(&self.fm_status_text);
@@ -433,31 +506,30 @@ impl InstallerApp {
         }
     }
 
-    fn render_tasks_section(&mut self, ui: &mut egui::Ui, busy: bool) {
+    fn render_tasks_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, locked: bool) {
         ui.horizontal(|ui| {
-            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.install_t2, "Install Thief II campaign"));
+            ui.add_enabled(!locked, egui::Checkbox::new(&mut self.install_t2, "Install Thief II campaign"));
             ui.add_enabled(
-                !busy,
+                !locked,
                 egui::Checkbox::new(&mut self.convert_fms, "Convert Thief II fan mission(s)"),
             );
         });
         if self.convert_fms {
             ui.add_space(4.0);
-            self.render_fm_picker(ui, busy);
+            self.render_fm_picker(ui, ctx, locked);
         }
     }
 
-    fn render_ffmpeg_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) {
+    fn render_ffmpeg_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, locked: bool) {
+        let mut want_download = false;
+        let mut pick_ffmpeg = false;
         ui.horizontal(|ui| {
             ui.label("Cutscene converter (ffmpeg):");
             match &self.ffmpeg_found {
                 Some(p) => {
                     ui.weak(p.display().to_string());
-                    if ui.add_enabled(!busy, egui::Button::new("Change...")).clicked() {
-                        if let Some(picked) = rfd::FileDialog::new().pick_file() {
-                            self.ffmpeg_path = picked.to_string_lossy().into_owned();
-                            self.refresh_status();
-                        }
+                    if ui.add_enabled(!locked, egui::Button::new("Change...")).clicked() {
+                        pick_ffmpeg = true;
                     }
                 }
                 None => {
@@ -469,48 +541,46 @@ impl InstallerApp {
                             "Not found (needed for cutscenes)",
                         );
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Download")).clicked() {
-                        self.start_ffmpeg_download(ctx.clone());
+                    if ui.add_enabled(!locked, egui::Button::new("Download")).clicked() {
+                        want_download = true;
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Browse...")).clicked() {
-                        if let Some(picked) = rfd::FileDialog::new().pick_file() {
-                            self.ffmpeg_path = picked.to_string_lossy().into_owned();
-                            self.refresh_status();
-                        }
+                    if ui.add_enabled(!locked, egui::Button::new("Browse...")).clicked() {
+                        pick_ffmpeg = true;
                     }
                 }
             }
         });
+        if want_download {
+            self.start_ffmpeg_download(ctx.clone());
+        } else if pick_ffmpeg {
+            self.open_picker(ctx.clone(), PickerTarget::FfmpegFile);
+        }
     }
 
-    fn render_script_packs_section(&mut self, ui: &mut egui::Ui, busy: bool) {
+    fn render_script_packs_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, locked: bool) {
         ui.separator();
+        let mut pick_target = None;
         ui.horizontal(|ui| {
             ui.label("External script packs:");
-            if ui.add_enabled(!busy, egui::Button::new("Add File...")).clicked() {
-                if let Some(p) = rfd::FileDialog::new().pick_file() {
-                    if !self.script_packs.contains(&p) {
-                        self.script_packs.push(p);
-                    }
-                }
+            if ui.add_enabled(!locked, egui::Button::new("Add File...")).clicked() {
+                pick_target = Some(PickerTarget::ScriptPackFile);
             }
-            if ui.add_enabled(!busy, egui::Button::new("Add Folder...")).clicked() {
-                if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                    if !self.script_packs.contains(&p) {
-                        self.script_packs.push(p);
-                    }
-                }
+            if ui.add_enabled(!locked, egui::Button::new("Add Folder...")).clicked() {
+                pick_target = Some(PickerTarget::ScriptPackDir);
             }
-            if !self.script_packs.is_empty() && ui.add_enabled(!busy, egui::Button::new("Clear")).clicked() {
+            if !self.script_packs.is_empty() && ui.add_enabled(!locked, egui::Button::new("Clear")).clicked() {
                 self.script_packs.clear();
             }
         });
+        if let Some(target) = pick_target {
+            self.open_picker(ctx.clone(), target);
+        }
 
         let mut remove_idx = None;
         for (idx, pack) in self.script_packs.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.weak(pack.display().to_string());
-                if ui.add_enabled(!busy, egui::Button::new("Remove")).clicked() {
+                if ui.add_enabled(!locked, egui::Button::new("Remove")).clicked() {
                     remove_idx = Some(idx);
                 }
             });
@@ -520,7 +590,7 @@ impl InstallerApp {
         }
 
         ui.add_enabled(
-            !busy,
+            !locked,
             egui::Checkbox::new(
                 &mut self.install_script_dlls,
                 "Install 64-bit script DLLs from script packs into Remastered folder",
@@ -528,17 +598,17 @@ impl InstallerApp {
         );
     }
 
-    fn render_options_section(&mut self, ui: &mut egui::Ui, busy: bool) {
+    fn render_options_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, locked: bool) {
         egui::CollapsingHeader::new("Advanced options")
             .default_open(false)
             .show(ui, |ui| {
                 let opts = &mut self.options;
-                ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.include_t2fix, "Include T2Fix patches if installed"));
-                ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.unshadow_tier1, "Use Remastered fonts, menus, and book layouts"));
-                ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.unshadow_tier2, "Use Remastered HD shared models"));
-                ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.clean_tier3, "Remove unused 32-bit binaries and duplicate files"));
-                ui.add_enabled(!busy, egui::Checkbox::new(&mut opts.skip_movies, "Skip cutscene and briefing video conversion"));
-                self.render_script_packs_section(ui, busy);
+                ui.add_enabled(!locked, egui::Checkbox::new(&mut opts.include_t2fix, "Include T2Fix patches if installed"));
+                ui.add_enabled(!locked, egui::Checkbox::new(&mut opts.unshadow_tier1, "Use Remastered fonts, menus, and book layouts"));
+                ui.add_enabled(!locked, egui::Checkbox::new(&mut opts.unshadow_tier2, "Use Remastered HD shared models"));
+                ui.add_enabled(!locked, egui::Checkbox::new(&mut opts.clean_tier3, "Remove unused 32-bit binaries and duplicate files"));
+                ui.add_enabled(!locked, egui::Checkbox::new(&mut opts.skip_movies, "Skip cutscene and briefing video conversion"));
+                self.render_script_packs_section(ui, ctx, locked);
             });
     }
 
@@ -557,10 +627,16 @@ impl InstallerApp {
         }
     }
 
-    fn render_action_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) {
+    fn render_action_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        busy: bool,
+        locked: bool,
+    ) {
         let t2_ff_ok = !self.install_t2 || self.options.skip_movies || self.ffmpeg_found.is_some();
         let fm_ready = !self.convert_fms || (self.fm_valid && !self.fm_targets.is_empty());
-        let can_run = !busy
+        let can_run = !locked
             && self.t2_info.valid
             && self.rem_info.valid
             && (self.install_t2 || self.convert_fms)
@@ -573,13 +649,13 @@ impl InstallerApp {
                 self.start_run(ctx.clone());
             }
             if self.convert_fms {
-                let can_scan = !busy && self.rem_info.valid && self.fm_valid && !self.fm_targets.is_empty();
+                let can_scan = !locked && self.rem_info.valid && self.fm_valid && !self.fm_targets.is_empty();
                 if ui.add_enabled(can_scan, egui::Button::new("Scan FMs")).clicked() {
                     self.start_fm_scan(ctx.clone());
                 }
             }
             if !can_run
-                && !busy
+                && !locked
                 && self.t2_info.valid
                 && self.rem_info.valid
                 && self.install_t2
@@ -598,7 +674,11 @@ impl eframe::App for InstallerApp {
             self.refresh_status();
         }
 
-        let busy = self.shared.lock().unwrap().busy;
+        let (busy, dialog_open) = {
+            let s = self.shared.lock().unwrap();
+            (s.busy, s.dialog_open)
+        };
+        let locked = busy || dialog_open;
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Thief II & FM Installer for Thief Remastered");
@@ -606,39 +686,52 @@ impl eframe::App for InstallerApp {
             ui.add_space(10.0);
 
             let mut need_refresh = false;
+            let mut browse_target = None;
             egui::Grid::new("paths_grid").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
-                need_refresh |= Self::path_picker_row(
+                let (t2_ch, t2_br) = Self::path_picker_row(
                     ui,
                     "Thief II Folder:",
                     &mut self.t2_path,
                     self.t2_info.valid,
                     &self.t2_info.status_text,
-                    busy,
+                    locked,
                 );
-                need_refresh |= Self::path_picker_row(
+                need_refresh |= t2_ch;
+                if t2_br {
+                    browse_target = Some(PickerTarget::T2Dir);
+                }
+
+                let (rem_ch, rem_br) = Self::path_picker_row(
                     ui,
                     "Remastered Folder:",
                     &mut self.remaster_path,
                     self.rem_info.valid,
                     &self.rem_info.status_text,
-                    busy,
+                    locked,
                 );
+                need_refresh |= rem_ch;
+                if rem_br {
+                    browse_target = Some(PickerTarget::RemasterDir);
+                }
             });
             if need_refresh {
                 self.refresh_status();
             }
+            if let Some(target) = browse_target {
+                self.open_picker(ctx.clone(), target);
+            }
 
             ui.add_space(8.0);
-            self.render_tasks_section(ui, busy);
+            self.render_tasks_section(ui, ctx, locked);
 
             ui.add_space(8.0);
-            self.render_ffmpeg_row(ui, ctx, busy);
+            self.render_ffmpeg_row(ui, ctx, locked);
 
             ui.add_space(8.0);
-            self.render_options_section(ui, busy);
+            self.render_options_section(ui, ctx, locked);
 
             ui.add_space(10.0);
-            self.render_action_row(ui, ctx, busy);
+            self.render_action_row(ui, ctx, busy, locked);
 
             let s = self.shared.lock().unwrap();
             let show_progress = busy || s.progress > 0.0;
