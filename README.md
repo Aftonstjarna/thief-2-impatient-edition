@@ -1,6 +1,6 @@
 # Thief II: The Metal Age — Remastered Installer (Windows & Linux)
 
-A standalone, pure-Rust GUI + CLI installer that builds a fully patched, self-contained `fms/thief_2.kpf` package for **Thief: The Dark Project Remastered** using copyrighted *Thief II* game assets sourced directly from your own Thief II installation (stock Steam/GOG **or** T2Fix-patched).
+A standalone, pure-Rust GUI + CLI installer that builds a fully patched, self-contained `fms/thief_2.kpf` package for the *Thief II* campaign and converts *Thief II* Fan Missions (FMs) into standalone `.kpf` packages for **Thief: The Dark Project Remastered** using copyrighted *Thief II* game assets sourced directly from your own Thief II installation (stock Steam/GOG **or** T2Fix-patched).
 
 No retail *Thief II* assets are bundled in this repository.
 
@@ -12,6 +12,11 @@ No retail *Thief II* assets are bundled in this repository.
   - Launch with no arguments for a native GUI with folder pickers, install auto-detection (Steam & GOG), progress bar, and live log.
   - Pass `--cli` / flags for headless/scripted builds or `.kpf` verification (`--verify-only`).
 - **Supports Stock & T2Fix Installs**: Automatically imports `RES/*.crf`, `miss*.mis`, `dark.gam`, `motiondb.bin`, `MOVIES/*.avi`, plus optional `cam_mod.ini` / `PATCH/` / `MODS/` / `dbmods/` layers.
+- **Thief II Fan Mission (FM) Conversion & Preflight Scanner (Beta)**:
+  - Convert a single Thief II FM (`.zip` or extracted folder) or batch-convert an entire folder of FMs into standalone `.kpf` archives in GUI or CLI mode, optionally alongside the Thief II campaign build.
+  - Run `--fm-scan` to inspect mission scripts, custom `.gam` files, `.dds`/`.avi` assets, and known third-party script dependencies before converting.
+  - Automatically downloads and caches `tnhScript 3` (GPLv3, `whoopdedo/tnhscript`) on demand when an FM needs supported `tnhScript` scripts, and supports external Squirrel or 64-bit `*-windows-x86_64.dll` script packs (`--script-pack`, `--install-script-dlls`).
+  - Handles FM language-subdirectory audio/string unshadowing and strips overridden vanilla Thief II dialogue and campaign movie subtitles so custom FM audio and subtitles play cleanly.
 - **Full Remastered Compatibility**:
   - Embeds ported 64-bit Squirrel scripts (`sq_scripts/T2_*.nut`) covering Missions 1–16 + `dark.gam` + T2Fix scripts.
   - Embeds deferred `DiffDestroy`/`DiffPermit` fixes (`90_fix_diffdestr.dml`), T1 achievement isolation (`95_undo_t1_ach.dml`), and mission DML/material fixes (*Eavesdropping* listening rooms, *Trail of Blood* blue water opacity/materials, and *Life of the Party* sky/fog).
@@ -31,6 +36,8 @@ Run the binary with no arguments:
 ```
 (Or double-click `t2-re-impatient-installer.exe` on Windows.)
 
+You can select **Install Thief II campaign**, **Convert Thief II fan mission(s)** (single `.zip`, extracted FM folder, or a batch folder of FMs), or both in one run.
+
 ### CLI Mode
 ```bash
 # Auto-detect installs, download ffmpeg if missing, and build fms/thief_2.kpf:
@@ -42,7 +49,19 @@ Run the binary with no arguments:
   --remaster "/path/to/Thief The Dark Project Remastered" \
   --ffmpeg /usr/bin/ffmpeg
 
-# Verify an existing thief_2.kpf:
+# Inspect an FM before converting:
+./t2-re-impatient-installer --fm-scan "/path/to/MyFM.zip"
+
+# Convert a single FM or a batch folder of FMs (downloads tnhScript 3 on demand if needed):
+./t2-re-impatient-installer --cli --fm "/path/to/MyFM.zip" --download-ffmpeg --download-tnhscript
+
+# Build the Thief II campaign and convert FM(s) in one run:
+./t2-re-impatient-installer --cli --thief2 --fm "/path/to/fm_folder" --download-ffmpeg --download-tnhscript
+
+# Supply an external Squirrel or 64-bit DLL script pack (pass --install-script-dlls for *-windows-x86_64.dll packs):
+./t2-re-impatient-installer --cli --fm "/path/to/MyFM.zip" --script-pack "/path/to/pack"
+
+# Verify an existing .kpf:
 ./t2-re-impatient-installer --verify-only "/path/to/fms/thief_2.kpf"
 ```
 
@@ -61,6 +80,13 @@ On Windows, cross-compilation from Linux is also supported via `cargo-xwin` or G
 ---
 
 ## Changelog
+
+### v1.0.0-beta.4
+- **Thief II Fan Mission (FM) converter & preflight scanner (Beta)**: Added single-FM and batch-folder conversion in both GUI and CLI (`--fm`), preflight compatibility scanning (`--fm-scan`), and combined Thief II campaign + FM builds (`--thief2` + `--fm`).
+- **On-demand `tnhScript 3` & external script packs**: Automatically downloads and caches `tnhScript 3` (GPLv3, `whoopdedo/tnhscript`) when needed (`--download-tnhscript` or GUI toggle), and adds `--script-pack` / `--install-script-dlls` for external Squirrel and 64-bit native script packs.
+- **FM dialogue, subtitle, and script compatibility**: Unshadows FM voice, audio, and string replacements against base Thief II and Remastered language folders; removes vanilla Thief II campaign movie subtitles and overridden dialogue entries so base-game subtitles do not play over custom FM dialogue; fixes case-insensitive `TrapMetaProp` link parameters, `T2_Gen` Squirrel script loading order, and adds `TrapFrobber` / `WelcomeRoom` support.
+- **Base-game Mission Select fix**: Stops writing `starting_mission` into generated `fm.cfg` files and strips `starting_mission` / `starting_mission_id` from FM configs so returning to *The Dark Project* no longer forces Mission Select into Keeper Training.
+- **Linux file picker fix**: Switched Linux file/folder dialogs to the `xdg-portal` + `async-std` backend, fixing GUI crashes when opening file pickers.
 
 ### v1.0.0-beta.3
 - **Broader DDS conversion** ([PR #1](https://github.com/Aftonstjarna/thief-2-impatient-edition/pull/1) by `@petergeneric`): Added support for uncompressed 24-bpp RGB DDS textures, post-decode cropping for DXT1/3/5 textures with non-multiple-of-4 dimensions, overflow guards, and unit tests.
@@ -97,4 +123,4 @@ This project, its compatibility scripts, and its documentation were created with
 
 - **Requires legitimately owned copies** of *Thief II: The Metal Age* and *Thief: The Dark Project Remastered*. Zero retail game assets (models, textures, audio, missions, strings, or movies) are bundled in this repository; all game data is sourced locally from the user's own installation.
 - **Not affiliated with or endorsed by** Looking Glass Studios, Eidos, Square Enix, Embracer Group, Nightdive Studios, or Atari. All trademarks belong to their respective owners.
-- **License**: Installer code and clean-room Squirrel compatibility scripts are licensed under the [MIT License](LICENSE). Optional `ffmpeg` downloads fetch official LGPL static builds (`BtbN/FFmpeg-Builds`).
+- **License**: Installer code and clean-room Squirrel compatibility scripts are licensed under the [MIT License](LICENSE). Optional `ffmpeg` downloads fetch official LGPL static builds (`BtbN/FFmpeg-Builds`), and optional on-demand `tnhScript 3` downloads fetch `whoopdedo/tnhscript` (GPLv3).
