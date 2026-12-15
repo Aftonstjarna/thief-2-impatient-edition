@@ -179,9 +179,79 @@ pub fn patch_dml_content(rel_path_lower: &str, raw: &[u8]) -> Vec<u8> {
         }
     }
 
+    // 4. Strip T2Fix miss1.mis.dml's indexed [N] whistle FrobInert workaround because
+    // Thief1Remastered.exe darkdbmod ignores [N] indices, corrupting Basso's Step 0 walk
+    // and leaving SignalWhistle (378) permanently FrobInert.
+    if rel_path_lower == "miss1.mis.dml" || rel_path_lower.ends_with("/miss1.mis.dml") {
+        lines = strip_broken_miss1_whistle_fix(lines);
+    }
+
     let mut out = lines.join(eol);
     out.push_str(eol);
     out.into_bytes()
+}
+
+fn is_miss1_whistle_frobinert(line: &str) -> bool {
+    let code = line.split("//").next().unwrap_or("").trim();
+    let tokens: Vec<&str> = code.split_whitespace().collect();
+    tokens.len() == 3
+        && tokens[0].eq_ignore_ascii_case("+metaprop")
+        && tokens[1] == "378"
+        && tokens[2].trim_matches('"').eq_ignore_ascii_case("frobinert")
+}
+
+fn is_miss1_basso_conv_header(line: &str) -> bool {
+    let code = line.split("//").next().unwrap_or("").trim();
+    let tokens: Vec<&str> = code.split_whitespace().collect();
+    if tokens.len() < 3 || !tokens[0].eq_ignore_ascii_case("objprop") || tokens[1] != "156" {
+        return false;
+    }
+    let prop = tokens[2].trim_matches('"');
+    prop.eq_ignore_ascii_case("ai_converation") || prop.eq_ignore_ascii_case("ai_conversation")
+}
+
+/// Removes T2Fix's `+MetaProp 378 "FrobInert"` and bracket-indexed `ObjProp 156 "AI_Converation"` block.
+fn strip_broken_miss1_whistle_fix(lines: Vec<String>) -> Vec<String> {
+    let mut filtered = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        if is_miss1_whistle_frobinert(&lines[i]) {
+            i += 1;
+            continue;
+        }
+        if is_miss1_basso_conv_header(&lines[i]) {
+            let mut j = i;
+            let mut depth: usize = 0;
+            let mut saw_open = false;
+            let mut has_indexed_field = false;
+            while j < lines.len() {
+                let code = lines[j].split("//").next().unwrap_or("");
+                if code.contains("\"[") {
+                    has_indexed_field = true;
+                }
+                let opens = code.matches('{').count();
+                let closes = code.matches('}').count();
+                if opens > 0 {
+                    saw_open = true;
+                }
+                depth = depth.saturating_add(opens).saturating_sub(closes);
+                j += 1;
+                if saw_open && depth == 0 {
+                    break;
+                }
+                if !saw_open && j > i + 1 {
+                    break;
+                }
+            }
+            if saw_open && has_indexed_field {
+                i = j;
+                continue;
+            }
+        }
+        filtered.push(lines[i].clone());
+        i += 1;
+    }
+    filtered
 }
 
 #[cfg(test)]
@@ -244,5 +314,61 @@ mod tests {
 
         let neg_fingerprinted = b"DML1\n!FINGERPRINT\n{\n}\n#script \"nvscript\"\n";
         assert!(extract_unfingerprinted_dbmod_scripts(neg_fingerprinted).is_empty());
+    }
+
+    #[test]
+    fn test_miss1_dml_strips_broken_indexed_whistle_fix() {
+        let src = br#"DML1
+
+//Running Interference
+
+FINGERPRINT
+{
+	QVAR T2origmis == 1
+}
+
+#script "nvscript"
+#script "script-t2"
+
+//Fix whistle
++MetaProp 378 "FrobInert"
+ObjProp 156 "AI_Converation"//[sic]
+{
+	"Actor"[11] ActorOne
+	"Conversation: Action 5"[1] "Add/Remove Meta-property(Add/Remove,Mprop name,Target Objects)"
+	"   Argument 1"[11] Remove
+	"   Argument 2"[11] FrobInert
+	"   Argument 3"[11] 378
+}
+//Fix Basso
+-Link 75 68 "AIWatchObj"
+-Link 75 233 "AIWatchObj"
+Create "Marker" "Goal0Trig"
+{
+	+ObjProp "TrapQVar"
+	{
+		"" =1:goal_state_0
+	}
+}
+//Fix front gates
++Link 271 270 "ScriptParams"
+{
+	"" Double
+}
+//Block frob on secret door
++ObjProp 359 "BlockFrob"
+{
+	"" true
+}
+"#;
+
+        let patched = String::from_utf8(patch_dml_content("miss1.mis.dml", src)).unwrap();
+        assert!(!patched.contains("FrobInert"));
+        assert!(!patched.contains("AI_Converation"));
+        assert!(!patched.contains("[11]"));
+        assert!(patched.contains("-Link 75 68 \"AIWatchObj\""));
+        assert!(patched.contains("Create \"Marker\" \"Goal0Trig\""));
+        assert!(patched.contains("+Link 271 270 \"ScriptParams\""));
+        assert!(patched.contains("+ObjProp 359 \"BlockFrob\""));
     }
 }

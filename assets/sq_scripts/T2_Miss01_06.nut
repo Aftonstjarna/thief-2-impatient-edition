@@ -264,10 +264,13 @@ class WhistleCall extends SqRootScript
             frobber = Object.Named("Player");
         local srcObj = (frobber != 0 && Object.Exists(frobber)) ? frobber : self;
 
+        local wr = Object.Named("M-WhistleResponse");
         foreach (lnk in Link.GetAll("ScriptParams", self))
         {
             local maxDist = LinkTools.LinkGetData(lnk, "").tointeger();
             local dest = LinkDest(lnk);
+            if (wr != 0 && dest != 0 && Object.Exists(dest) && !Object.HasMetaProperty(dest, wr))
+                continue;
             if (dest != 0 && Object.Exists(dest) &&
                 (Object.Position(srcObj) - Object.Position(dest)).Length() < maxDist.tofloat() &&
                 Quest.Get("goal_state_0") != 1)
