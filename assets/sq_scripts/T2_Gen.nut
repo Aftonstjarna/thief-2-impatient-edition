@@ -1400,12 +1400,21 @@ class DoubleButton extends SqRootScript
         local source = message().from;
         local stateProperty = Property.Possessed(source, "StTweqJoints") ? "StTweqJoints" : "StTweqRot";
         if (Property.Possessed(source, stateProperty))
-            Move((Property.Get(source, stateProperty, "AnimS") & 2) == 0, false);
+        {
+            local animS = Property.Get(source, stateProperty, "AnimS").tointeger();
+            local forward = ((animS & 1) != 0) ? ((animS & 2) == 0) : ((animS & 2) != 0);
+            Move(forward, false);
+        }
     }
 
     function IsForward()
     {
-        return Property.Possessed(self, "StTweqJoints") && (Property.Get(self, "StTweqJoints", "AnimS") & 2) == 0;
+        if (!Property.Possessed(self, "StTweqJoints"))
+            return false;
+        local animS = Property.Get(self, "StTweqJoints", "AnimS").tointeger();
+        // When active (bit 0), Reverse=0 means moving forward.
+        // When halted (bit 0 clear), Reverse=2 means resting at the forward limit (next move is reverse).
+        return ((animS & 1) != 0) ? ((animS & 2) == 0) : ((animS & 2) != 0);
     }
 
     function Toggle(sideEffects = true)
@@ -1428,8 +1437,8 @@ class DoubleButton extends SqRootScript
             forward ? eTweqDo.kTweqDoForward : eTweqDo.kTweqDoReverse);
         SetJointDirection("Joint1AnimS", !forward);
         SetJointDirection("Joint2AnimS", forward);
-        Sound.PlayEnvSchema(self, forward ? "Event StateChange DirectionState Forward" :
-            "Event StateChange DirectionState Reverse", self);
+        Sound.PlayEnvSchema(self, forward ? "Event StateChange, DirectionState Forward" :
+            "Event StateChange, DirectionState Reverse", self, 0, eEnvSoundLoc.kEnvSoundAtObjLoc);
         Link.BroadcastOnAllLinks(self, "SynchUp", "~FrobProxy");
         if (sideEffects)
             NotifyParameter("SideEffect", "ToggleNoSE");
@@ -1465,7 +1474,16 @@ class DoubleButton extends SqRootScript
             return;
 
         ClearData("PendingOutput");
-        T2BroadcastControl(self, forward ? "TurnOn" : "TurnOff");
+
+        local flags = 0;
+        if (Property.Possessed(self, "TrapFlags"))
+            flags = Property.Get(self, "TrapFlags").tointeger();
+        if ((forward && (flags & 4) != 0) || (!forward && (flags & 8) != 0))
+            return;
+        local sendOn = ((flags & 2) != 0) ? !forward : forward;
+        T2BroadcastControl(self, sendOn ? "TurnOn" : "TurnOff");
+        if ((flags & 1) != 0)
+            Property.SetSimple(self, "Locked", true);
     }
 }
 
