@@ -100,7 +100,7 @@ class TheRecording extends SqRootScript
             if (Link.AnyExist("SoundDescription", self))
             {
                 local schema = LinkDest(Link.GetOne("SoundDescription", self));
-                if (schema != 0 && Sound.PlaySchemaAmbient(self, schema, 0))
+                if (schema != 0 && Sound.PlaySchemaAmbient(self, schema))
                     SetData("Playing", 1);
             }
         }

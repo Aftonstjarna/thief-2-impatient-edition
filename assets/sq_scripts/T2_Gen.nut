@@ -2062,9 +2062,9 @@ class Instrument extends SqRootScript
         if (fromInv)
         {
             local now = GetTime();
-            if (IsDataSet("LastUse") && GetData("LastUse") == now)
+            if (IsDataSet("InstrumentLastUse") && GetData("InstrumentLastUse") == now)
                 return;
-            SetData("LastUse", now);
+            SetData("InstrumentLastUse", now);
 
             if (Object.InheritsFrom(self, "SignalWhistle") && Object.Exists("use_birdcall"))
             {

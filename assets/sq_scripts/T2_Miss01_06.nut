@@ -138,7 +138,7 @@ class Basso extends SqRootScript
             local jendoor = Object.Named("JenivereDoor");
             local snd = Object.Named("lockpik");
             if (jendoor != 0 && snd != 0)
-                Sound.PlaySchemaAtObject(jendoor, snd, jendoor, 0);
+                Sound.PlaySchemaAtObject(jendoor, snd, jendoor);
             if (jendoor != 0)
                 ActReact.React("tweq_control", 1.0, jendoor, 0, eTweqType.kTweqTypeJoints, eTweqDo.kTweqDoActivate);
         }
@@ -254,9 +254,9 @@ class WhistleCall extends SqRootScript
             return;
 
         local now = GetTime();
-        if (IsDataSet("LastUse") && GetData("LastUse") == now)
+        if (IsDataSet("WhistleCallLastUse") && GetData("WhistleCallLastUse") == now)
             return;
-        SetData("LastUse", now);
+        SetData("WhistleCallLastUse", now);
 
         local frobber = 0;
         try { frobber = message().Frobber; } catch (e) {}
