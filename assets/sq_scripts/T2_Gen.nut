@@ -2067,6 +2067,10 @@ class Instrument extends SqRootScript
             local schema = "";
             if (Object.InheritsFrom(self, "SignalWhistle"))
                 schema = "use_birdcall";
+            else if (Object.InheritsFrom(self, "Harp"))
+                schema = "pluck_harp";
+            else if (Object.InheritsFrom(self, "Piano"))
+                schema = "play_piano";
             else if (Property.Possessed(self, "GameDesc"))
                 schema = Property.Get(self, "GameDesc");
 
