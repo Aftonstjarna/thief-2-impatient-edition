@@ -20,7 +20,7 @@ No retail *Thief II* assets are bundled in this repository.
   - Automatically downloads and caches `tnhScript 3` (GPLv3, `whoopdedo/tnhscript`) on demand when an FM needs supported `tnhScript` scripts, and supports external Squirrel or 64-bit `*-windows-x86_64.dll` script packs (`--script-pack`, `--install-script-dlls`).
   - Handles FM language-subdirectory audio/string unshadowing and strips overridden vanilla Thief II dialogue and campaign movie subtitles so custom FM audio and subtitles play cleanly.
 - **Full Remastered Compatibility**:
-  - **Remastered Action Wheel & MCM Support (*Thief II* & *The Black Parade*)**: Installs a freestanding 64-bit script module (`t2wheel-windows-x86_64.dll`) and companion global mod (`mods/t2wheel.kpf`) that dynamically add *Thief II* weapons/tools and *The Black Parade* tools to Nightdive's native 3D action wheels (keyboard/mouse and gamepad) whenever those items exist in the active mission, while leaving vanilla *Thief I* wheels untouched. Also registers items automatically with `Weapon Wheel+` (`tfwheel.kpf`) when enabled, and includes an optional **Thief II: Impatient Edition** Mod Configuration Menu page (when `thief-mcm` is installed) for binding Mechanical Eye zoom controls (keyboard/mouse and gamepad).
+  - **Remastered Action Wheel & MCM Support (*Thief II* & *The Black Parade*)**: Installs a freestanding 64-bit script module (`t2wheel-windows-x86_64.dll`) and companion global mod (`mods/t2wheel.kpf`) that dynamically add *Thief II* weapons/tools and *The Black Parade* tools to Nightdive's native 3D action wheels (keyboard/mouse and gamepad) whenever those items exist in the active mission, while leaving vanilla *Thief I* wheels untouched. Also fixes dynamic Items Wheel per-item stack counts and 3D icon models across *Thief II*, *The Black Parade*, and *Thief: The Dark Project*, registers items automatically with `Weapon Wheel+` (`tfwheel.kpf`) when enabled, and includes an optional **Thief II: Impatient Edition** Mod Configuration Menu page (when `thief-mcm` is installed) for binding Mechanical Eye zoom controls (keyboard/mouse and gamepad).
   - Embeds ported 64-bit Squirrel scripts (`sq_scripts/T2_*.nut`) covering Missions 1–16 + `dark.gam` + T2Fix scripts.
   - Embeds deferred `DiffDestroy`/`DiffPermit` fixes (`90_fix_diffdestr.dml`), T1 achievement isolation (`95_undo_t1_ach.dml`), and mission DML/material fixes (*Eavesdropping* listening rooms, *Trail of Blood* blue water opacity/materials, and *Life of the Party* sky/fog).
   - Upgrades `+Receptron` → `++Receptron` in `.dml` patches to prevent engine `ILinkQuery` leaks across mission restarts.
@@ -86,6 +86,10 @@ On Windows, cross-compilation from Linux is also supported via `cargo-xwin` or G
 ---
 
 ## Changelog
+
+### v1.0.0-beta.8
+- **Items Wheel stack count fix**: Fixed the Remastered dynamic Items Wheel showing the wrong or non-updating count when carrying multiple distinct stacks of items that share a base archetype (such as keys in *Eavesdropping*).
+- **Items Wheel 3D icon & color fix**: Fixed the Remastered dynamic Items Wheel rendering the base archetype model instead of each carried item's actual model and color (such as colored keys and the *Shipping Label* in *Shipping ... and Receiving*). Works across *Thief II*, *The Black Parade*, and *Thief: The Dark Project*.
 
 ### v1.0.0-beta.7
 - **Gas lamp flame fix**: Fixed *Thief II* gas lamps rendering as bright white, pink, and red squares under the Remastered visual pack by upgrading `GasFlame` to the Remastered blue flame sprite (`ND-flameprtB`) while preserving doused lamp state across saves.
