@@ -2823,3 +2823,85 @@ class TrapFrobber extends SqRootScript
     function OnTurnOn() { HandleTrigger(true); }
     function OnTurnOff() { HandleTrigger(false); }
 }
+
+// ============================================================================
+// Weapon Wheel+ (tfwheel.kpf by IanGleeson / Taffer) integration
+// Registers Thief II weapons and tools into ::TPWheelRegistry so they appear
+// automatically when Weapon Wheel+ is enabled alongside thief_2.kpf.
+// ============================================================================
+if (!("TPWheelRegistry" in getroottable()))
+    ::TPWheelRegistry <- {};
+
+::TPWheelRegistry["t2_vinearrow"] <- {
+    key = "tp_vinearrow",
+    arch = "VineArrow",
+    angle = 180,
+    label = "Vine Arrow",
+    desc = "Produced by Viktoria's magic. This arrow can take root on grillwork as well as any surface a normal rope arrow could stick in."
+};
+::TPWheelRegistry["t2_flare"] <- {
+    wheel = "tools",
+    after = ["flashbomb"],
+    key = "tp_flare",
+    arch = ["LitFlare", "Flare"],
+    label = "Flare",
+    desc = "Each flare will illuminate your surroundings for a short period of time."
+};
+::TPWheelRegistry["t2_flashmine"] <- {
+    wheel = "tools",
+    after = ["mine", "gasmine"],
+    key = "tp_flashmine",
+    arch = "FlashMine",
+    label = "Flash Mine",
+    desc = "This grenade has a proximity sensor, and will produce a blinding flash when approached.",
+    works = [2, 2, 2]
+};
+::TPWheelRegistry["t2_invispotion"] <- {
+    wheel = "tools",
+    after = ["speedpotion"],
+    key = "tp_invispotion",
+    arch = "InvisiPotion",
+    label = "Invisibility Potion",
+    desc = "This potion makes you invisible! Beware that it only lasts a few seconds, and does not make you inaudible."
+};
+::TPWheelRegistry["t2_slowfall"] <- {
+    wheel = "tools",
+    after = ["tp_invispotion", "speedpotion"],
+    key = "tp_slowfall",
+    arch = "SlowFallPotion",
+    label = "Slow-fall Potion",
+    desc = "This potion arrests some of your downward velocity when taken, and reduces the effect of gravity."
+};
+::TPWheelRegistry["t2_scoutorb"] <- {
+    wheel = "tools",
+    after = ["compass"],
+    key = "tp_scoutorb",
+    arch = "CameraGrenade",
+    label = "Scouting Orb",
+    desc = "Connects to Garrett's mechanical eye using aetheric vibrations when dropped or thrown, allowing him to see from its location. USE key leaves this view."
+};
+::TPWheelRegistry["t2_frogegg"] <- {
+    wheel = "tools",
+    after = ["tp_flashmine", "mine"],
+    key = "t2_frogegg",
+    arch = "FrogEgg",
+    label = "Frogbeast Egg",
+    desc = "Smuggled into the city at great expense by Viktoria's agents, these items will burst soggily when thrown and produce a frog-beast, who will ally with you.",
+    works = [2, 2, 1]
+};
+::TPWheelRegistry["t2_explosivecharge"] <- {
+    wheel = "tools",
+    after = ["t2_frogegg", "mine"],
+    key = "t2_explosivecharge",
+    arch = "ExplosiveCharge",
+    label = "Explosive Charge",
+    desc = "A Mechanist explosive charge."
+};
+::TPWheelRegistry["t2_healingfruit"] <- {
+    wheel = "tools",
+    after = ["healingpotion"],
+    key = "t2_healingfruit",
+    arch = "HealingFruit",
+    label = "Healing Fruit",
+    desc = "Restores a small amount of health when eaten."
+};

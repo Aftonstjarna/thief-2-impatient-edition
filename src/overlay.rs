@@ -145,4 +145,27 @@ mod tests {
         }
         assert!(txt.contains("mission_map 1 2 4 5 6 7 9 8 10 11 14 15 12 13 16"));
     }
+
+    #[test]
+    fn test_t2_gen_registers_tp_wheel_entries() {
+        let gen = OVERLAY_SCRIPTS
+            .iter()
+            .find(|s| s.kpf_path == "sq_scripts/T2_Gen.nut")
+            .expect("T2_Gen.nut present");
+        let txt = std::str::from_utf8(gen.bytes).expect("valid UTF-8");
+        for key in [
+            "t2_vinearrow",
+            "t2_flare",
+            "t2_flashmine",
+            "t2_invispotion",
+            "t2_slowfall",
+            "t2_scoutorb",
+            "t2_frogegg",
+            "t2_explosivecharge",
+            "t2_healingfruit",
+        ] {
+            let needle = format!("::TPWheelRegistry[\"{}\"]", key);
+            assert!(txt.contains(&needle), "Missing {}", needle);
+        }
+    }
 }
