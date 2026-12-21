@@ -1,8 +1,8 @@
 use crate::builder::{
-    crf_prefix, extract_logo_pcx, filter_and_transform_entries, install_t2wheel_dll,
-    install_t2wheel_mod_kpf, is_authoring_junk, is_protected_remaster_ui_str, stage_disk,
-    stage_memory, stage_t2_shared_base, stage_t2fix_layers, write_and_verify_kpf, BuildOptions,
-    RemasterCatalogs, SourceEntry, StagedEntry, VerificationReport,
+    convert_automap_highlights, crf_prefix, extract_logo_pcx, filter_and_transform_entries,
+    install_t2wheel_dll, install_t2wheel_mod_kpf, is_authoring_junk, is_protected_remaster_ui_str,
+    stage_disk, stage_memory, stage_t2_shared_base, stage_t2fix_layers, write_and_verify_kpf,
+    BuildOptions, RemasterCatalogs, SourceEntry, StagedEntry, VerificationReport,
 };
 use crate::darkdb::{
     collect_mission_scripts, generate_diff_fix_dml, generate_fm_diff_fix_nut,
@@ -1257,6 +1257,7 @@ fn apply_fm_overlay(
     }
 
     unshadow_fm_entries(&fm_staged_keys, filtered, cats, opts, opened_zips)?;
+    convert_automap_highlights(filtered, opened_zips)?;
 
     Ok(FmOverlayResult {
         avi_entries,

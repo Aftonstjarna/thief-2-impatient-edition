@@ -2,11 +2,15 @@ use crate::darkdb::{generate_trapflags_dml, parse_dark_db};
 use crate::detect::{find_ci_path, T2_MISSION_NUMS};
 use crate::dml::patch_dml_content;
 use crate::ffmpeg::{convert_movies_parallel, extract_mission_thumbs_only, MovieJob};
-use crate::imgconv::{dds_to_png, make_campaign_image_png, resize_png_to_thumb};
+use crate::imgconv::{
+    composite_map_highlight_pcx_to_png, dds_to_png, decode_pcx_to_rgba, make_campaign_image_png,
+    resize_png_to_thumb,
+};
 use crate::overlay::{
     OVERLAY_DMLS, OVERLAY_MATERIALS, OVERLAY_META, OVERLAY_SCRIPTS, STOCK_DARK_GAM_DML,
     T2WHEEL_DLL_BYTES, T2WHEEL_DLL_NAME, T2WHEEL_MOD_FILES, T2WHEEL_MOD_KPF_NAME,
 };
+use image::RgbaImage;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -896,6 +900,108 @@ pub(crate) fn extract_logo_pcx(
         .and_then(|e| e.src.read_bytes(opened_zips).ok())
 }
 
+fn parse_automap_highlight_pcx_path(low: &str) -> Option<(&str, &str, usize)> {
+    if !low.starts_with("intrface/") || !low.ends_with(".pcx") {
+        return None;
+    }
+    let (dir, fname) = low.rsplit_once('/')?;
+    let b = fname.as_bytes();
+    if b.len() != 12
+        || b[0] != b'p'
+        || !b[1..4].iter().all(u8::is_ascii_digit)
+        || b[4] != b'r'
+        || !b[5..8].iter().all(u8::is_ascii_digit)
+        || &b[8..] != b".pcx"
+    {
+        return None;
+    }
+    let page_digits = &fname[1..4];
+    let room_idx = fname[5..8].parse::<usize>().ok()?;
+    Some((dir, page_digits, room_idx))
+}
+
+pub(crate) fn convert_automap_highlights(
+    filtered: &mut BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) -> Result<(), String> {
+    let matches: Vec<(String, String, String, String, usize)> = filtered
+        .iter()
+        .filter_map(|(low, item)| {
+            let (dir, page_digits, room_idx) = parse_automap_highlight_pcx_path(low)?;
+            Some((
+                low.clone(),
+                item.canon_path.clone(),
+                dir.to_string(),
+                page_digits.to_string(),
+                room_idx,
+            ))
+        })
+        .collect();
+
+    if matches.is_empty() {
+        return Ok(());
+    }
+
+    let mut page_cache: HashMap<String, Option<RgbaImage>> = HashMap::new();
+    let mut rect_cache: HashMap<String, Option<Vec<[i16; 4]>>> = HashMap::new();
+
+    for (low, canon_path, dir, page_digits, room_idx) in matches {
+        let Some(item) = filtered.remove(&low) else {
+            continue;
+        };
+        let raw = item.src.read_bytes(opened_zips)?;
+
+        let page_base = format!("{}/page{}", dir, page_digits);
+        let page_rgba = page_cache.entry(page_base.clone()).or_insert_with(|| {
+            let pcx_key = format!("{}.pcx", page_base);
+            if let Some(p_entry) = filtered.get(&pcx_key) {
+                if let Ok(bytes) = p_entry.src.read_bytes(opened_zips) {
+                    if let Ok(img) = decode_pcx_to_rgba(&bytes) {
+                        return Some(img);
+                    }
+                }
+            }
+            for ext in ["png", "bmp", "tga"] {
+                let key = format!("{}.{}", page_base, ext);
+                if let Some(p_entry) = filtered.get(&key) {
+                    if let Ok(bytes) = p_entry.src.read_bytes(opened_zips) {
+                        if let Ok(img) = image::load_from_memory(&bytes) {
+                            return Some(img.to_rgba8());
+                        }
+                    }
+                }
+            }
+            None
+        });
+
+        let bin_key = format!("{}/p{}ra.bin", dir, page_digits);
+        let rects = rect_cache.entry(bin_key.clone()).or_insert_with(|| {
+            let b_entry = filtered.get(&bin_key)?;
+            let bytes = b_entry.src.read_bytes(opened_zips).ok()?;
+            let mut out = Vec::with_capacity(bytes.len() / 8);
+            for chunk in bytes.as_chunks::<8>().0 {
+                out.push([
+                    i16::from_le_bytes([chunk[0], chunk[1]]),
+                    i16::from_le_bytes([chunk[2], chunk[3]]),
+                    i16::from_le_bytes([chunk[4], chunk[5]]),
+                    i16::from_le_bytes([chunk[6], chunk[7]]),
+                ]);
+            }
+            Some(out)
+        });
+
+        let rect = rects
+            .as_ref()
+            .and_then(|v| v.get(room_idx).copied())
+            .map(|[x1, y1, x2, y2]| (x1, y1, x2, y2));
+        let png = composite_map_highlight_pcx_to_png(&raw, page_rgba.as_ref(), rect)?;
+        let new_canon = format!("{}.png", &canon_path[..canon_path.len() - 4]);
+        stage_memory(filtered, new_canon, png);
+    }
+
+    Ok(())
+}
+
 pub(crate) fn filter_and_transform_entries(
     entries: BTreeMap<String, StagedEntry>,
     opts: &BuildOptions,
@@ -942,6 +1048,7 @@ pub(crate) fn filter_and_transform_entries(
     if !filtered.contains_key("dark.gam.dml") {
         stage_memory(&mut filtered, "dark.gam.dml", STOCK_DARK_GAM_DML.to_vec());
     }
+    convert_automap_highlights(&mut filtered, opened_zips)?;
     Ok(filtered)
 }
 
@@ -1540,5 +1647,67 @@ mod tests {
         let patched_lgt_vs: Vec<u16> = (0..8).map(|i| read_u16_le(&patched, lgt_o + i * 8 + 2)).collect();
         assert_eq!(patched_lgt_vs, vec![7, 3, 1, 5, 4, 0, 2, 6]);
         assert!(patch_recessed_bay_door_bin(&patched).is_none(), "patch must be idempotent");
+    }
+
+    fn make_test_pcx(width: u16, height: u16, pixels: &[u8], pal0: [u8; 3], pal1: [u8; 3]) -> Vec<u8> {
+        let mut pcx = vec![0u8; 128];
+        pcx[0] = 0x0A;
+        pcx[1] = 5;
+        pcx[2] = 0; // uncompressed
+        pcx[3] = 8;
+        pcx[8..10].copy_from_slice(&(width - 1).to_le_bytes());
+        pcx[10..12].copy_from_slice(&(height - 1).to_le_bytes());
+        pcx[65] = 1;
+        pcx[66..68].copy_from_slice(&width.to_le_bytes());
+        pcx.extend_from_slice(pixels);
+        pcx.push(0x0C);
+        let mut pal = vec![0u8; 768];
+        pal[0..3].copy_from_slice(&pal0);
+        pal[3..6].copy_from_slice(&pal1);
+        pcx.extend_from_slice(&pal);
+        pcx
+    }
+
+    #[test]
+    fn test_parse_and_convert_automap_highlights() {
+        assert_eq!(
+            parse_automap_highlight_pcx_path("intrface/miss2/english/p001r010.pcx"),
+            Some(("intrface/miss2/english", "001", 10))
+        );
+        assert_eq!(
+            parse_automap_highlight_pcx_path("intrface/miss1/p000r000.pcx"),
+            Some(("intrface/miss1", "000", 0))
+        );
+        assert_eq!(parse_automap_highlight_pcx_path("intrface/miss2/english/page001.pcx"), None);
+        assert_eq!(parse_automap_highlight_pcx_path("intrface/miss2/english/p001ra.pcx"), None);
+        assert_eq!(parse_automap_highlight_pcx_path("fam/p001r010.pcx"), None);
+
+        let page_pcx = make_test_pcx(4, 4, &[0u8; 16], [55, 65, 75], [200, 200, 200]);
+        let hl_pcx = make_test_pcx(2, 2, &[0, 1, 1, 0], [100, 255, 5], [230, 210, 160]);
+        let mut bin = Vec::new();
+        for v in [1i16, 1, 3, 3] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut filtered = BTreeMap::new();
+        stage_memory(&mut filtered, "intrface/miss2/english/PAGE001.PCX", page_pcx);
+        stage_memory(&mut filtered, "intrface/miss2/english/P001RA.BIN", bin);
+        stage_memory(&mut filtered, "intrface/miss2/english/P001R000.PCX", hl_pcx);
+
+        let mut opened = HashMap::new();
+        convert_automap_highlights(&mut filtered, &mut opened).expect("convert highlights");
+
+        assert!(!filtered.contains_key("intrface/miss2/english/p001r000.pcx"));
+        let entry = filtered
+            .get("intrface/miss2/english/p001r000.png")
+            .expect("highlight converted to png");
+        assert_eq!(entry.canon_path, "intrface/miss2/english/P001R000.png");
+        let png_bytes = entry.src.read_bytes(&mut opened).unwrap();
+        let dec = image::load_from_memory(&png_bytes).unwrap().to_rgba8();
+        assert_eq!(dec.dimensions(), (2, 2));
+        assert_eq!(dec.get_pixel(0, 0).0, [55, 65, 75, 255]);
+        assert_eq!(dec.get_pixel(1, 0).0, [230, 210, 160, 255]);
+        assert_eq!(dec.get_pixel(0, 1).0, [230, 210, 160, 255]);
+        assert_eq!(dec.get_pixel(1, 1).0, [55, 65, 75, 255]);
     }
 }

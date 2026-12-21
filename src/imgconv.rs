@@ -131,7 +131,7 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
 }
 
 /// Decodes ZSoft PCX (version 5: 8-bit 256-color paletted or 24-bit planar RGB) to RGBA8.
-pub fn decode_pcx_to_rgba(pcx: &[u8]) -> Result<RgbaImage, String> {
+fn decode_pcx_internal(pcx: &[u8], pal0_transparent: bool) -> Result<RgbaImage, String> {
     if pcx.len() < 128 || pcx[0] != 0x0A {
         return Err("Not a valid PCX file".into());
     }
@@ -191,12 +191,13 @@ pub fn decode_pcx_to_rgba(pcx: &[u8]) -> Result<RgbaImage, String> {
         for y in 0..height {
             let row = &decoded[y * scanline_bytes..];
             for (x, &pix) in row.iter().enumerate().take(width) {
-                let idx = pix as usize * 3;
-                img.put_pixel(
-                    x as u32,
-                    y as u32,
-                    Rgba([pal[idx], pal[idx + 1], pal[idx + 2], 255]),
-                );
+                let px = if pal0_transparent && pix == 0 {
+                    Rgba([0, 0, 0, 0])
+                } else {
+                    let idx = pix as usize * 3;
+                    Rgba([pal[idx], pal[idx + 1], pal[idx + 2], 255])
+                };
+                img.put_pixel(x as u32, y as u32, px);
             }
         }
         Ok(img)
@@ -220,6 +221,59 @@ pub fn decode_pcx_to_rgba(pcx: &[u8]) -> Result<RgbaImage, String> {
     } else {
         Err(format!("Unsupported PCX format (bpp={}, planes={})", bpp, nplanes))
     }
+}
+
+pub fn decode_pcx_to_rgba(pcx: &[u8]) -> Result<RgbaImage, String> {
+    decode_pcx_internal(pcx, false)
+}
+
+pub fn decode_pcx_to_rgba_pal0_transparent(pcx: &[u8]) -> Result<RgbaImage, String> {
+    decode_pcx_internal(pcx, true)
+}
+
+/// Converts a Thief II automap room highlight PCX (which uses palette index 0
+/// as chroma-key transparency) into a PNG safe for Remastered's premultiplied-alpha
+/// automap renderer. When the sibling map page and `PxxxRA.BIN` rect are available
+/// and in bounds, the highlight is composited onto a cropped opaque patch of the page.
+pub fn composite_map_highlight_pcx_to_png(
+    highlight_pcx: &[u8],
+    page_rgba: Option<&RgbaImage>,
+    rect: Option<(i16, i16, i16, i16)>,
+) -> Result<Vec<u8>, String> {
+    let hl = decode_pcx_to_rgba_pal0_transparent(highlight_pcx)?;
+
+    if let (Some(page), Some((x1, y1, x2, y2))) = (page_rgba, rect) {
+        if x1 >= 0
+            && y1 >= 0
+            && x2 > x1
+            && y2 > y1
+            && (x2 as u32) <= page.width()
+            && (y2 as u32) <= page.height()
+        {
+            let rw = (x2 - x1) as u32;
+            let rh = (y2 - y1) as u32;
+            let mut patch = image::imageops::crop_imm(page, x1 as u32, y1 as u32, rw, rh).to_image();
+            for p in patch.pixels_mut() {
+                p[3] = 255;
+            }
+            let hl_fit = if hl.width() != rw || hl.height() != rh {
+                image::imageops::resize(&hl, rw, rh, FilterType::Nearest)
+            } else {
+                hl
+            };
+            for y in 0..rh {
+                for x in 0..rw {
+                    let hp = *hl_fit.get_pixel(x, y);
+                    if hp[3] > 0 {
+                        patch.put_pixel(x, y, Rgba([hp[0], hp[1], hp[2], 255]));
+                    }
+                }
+            }
+            return encode_rgba_png(rw, rh, patch.as_raw());
+        }
+    }
+
+    encode_rgba_png(hl.width(), hl.height(), hl.as_raw())
 }
 
 pub fn make_campaign_image_png(pcx_opt: Option<&[u8]>) -> Result<Vec<u8>, String> {
@@ -415,5 +469,95 @@ mod tests {
         pcx[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
         pcx[65] = 1;
         assert!(decode_pcx_to_rgba(&pcx).is_err());
+    }
+
+    fn build_8bit_rle_pcx(width: u16, height: u16, pixels: &[u8], pal0: [u8; 3], pal1: [u8; 3]) -> Vec<u8> {
+        let mut pcx = vec![0u8; 128];
+        pcx[0] = 0x0A;
+        pcx[1] = 5;
+        pcx[2] = 1;
+        pcx[3] = 8;
+        pcx[8..10].copy_from_slice(&(width - 1).to_le_bytes());
+        pcx[10..12].copy_from_slice(&(height - 1).to_le_bytes());
+        pcx[65] = 1;
+        pcx[66..68].copy_from_slice(&width.to_le_bytes());
+        for &p in pixels {
+            pcx.push(p);
+        }
+        pcx.push(0x0C);
+        let mut pal = vec![0u8; 768];
+        pal[0..3].copy_from_slice(&pal0);
+        pal[3..6].copy_from_slice(&pal1);
+        pcx.extend_from_slice(&pal);
+        pcx
+    }
+
+    #[test]
+    fn test_map_highlight_composites_opaque_onto_page() {
+        let mut page = RgbaImage::from_pixel(4, 4, Rgba([40, 50, 60, 255]));
+        page.put_pixel(1, 2, Rgba([90, 80, 70, 255]));
+        let hl_pcx = build_8bit_rle_pcx(
+            2,
+            2,
+            &[0, 1, 1, 0],
+            [100, 255, 5],
+            [220, 200, 150],
+        );
+
+        let png = composite_map_highlight_pcx_to_png(&hl_pcx, Some(&page), Some((1, 1, 3, 3)))
+            .expect("composite map highlight");
+        let dec = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(dec.dimensions(), (2, 2));
+        for p in dec.pixels() {
+            assert_eq!(p[3], 255, "composited highlight must be fully opaque");
+            assert_ne!([p[0], p[1], p[2]], [100, 255, 5], "pal[0] green must not leak");
+        }
+        assert_eq!(dec.get_pixel(0, 0).0, [40, 50, 60, 255]);
+        assert_eq!(dec.get_pixel(1, 0).0, [220, 200, 150, 255]);
+        assert_eq!(dec.get_pixel(0, 1).0, [220, 200, 150, 255]);
+        assert_eq!(dec.get_pixel(1, 1).0, [40, 50, 60, 255]);
+
+        // Verify mismatched highlight dimensions resize cleanly to rect size.
+        let big_hl = build_8bit_rle_pcx(
+            4,
+            4,
+            &[
+                0, 0, 1, 1,
+                0, 0, 1, 1,
+                1, 1, 0, 0,
+                1, 1, 0, 0,
+            ],
+            [100, 255, 5],
+            [210, 190, 140],
+        );
+        let resized_png =
+            composite_map_highlight_pcx_to_png(&big_hl, Some(&page), Some((0, 0, 2, 2)))
+                .expect("composite resized highlight");
+        let rdec = image::load_from_memory(&resized_png).unwrap().to_rgba8();
+        assert_eq!(rdec.dimensions(), (2, 2));
+        for p in rdec.pixels() {
+            assert_eq!(p[3], 255);
+        }
+        assert_eq!(rdec.get_pixel(0, 0).0, [40, 50, 60, 255]);
+        assert_eq!(rdec.get_pixel(1, 0).0, [210, 190, 140, 255]);
+    }
+
+    #[test]
+    fn test_map_highlight_fallback_zeroes_pal0_rgb_and_alpha() {
+        let hl_pcx = build_8bit_rle_pcx(
+            2,
+            2,
+            &[0, 1, 0, 1],
+            [100, 255, 5],
+            [200, 180, 120],
+        );
+        let png = composite_map_highlight_pcx_to_png(&hl_pcx, None, None)
+            .expect("fallback map highlight");
+        let dec = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(dec.dimensions(), (2, 2));
+        assert_eq!(dec.get_pixel(0, 0).0, [0, 0, 0, 0]);
+        assert_eq!(dec.get_pixel(1, 0).0, [200, 180, 120, 255]);
+        assert_eq!(dec.get_pixel(0, 1).0, [0, 0, 0, 0]);
+        assert_eq!(dec.get_pixel(1, 1).0, [200, 180, 120, 255]);
     }
 }
