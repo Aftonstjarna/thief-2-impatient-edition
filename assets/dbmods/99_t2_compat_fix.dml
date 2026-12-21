@@ -34,3 +34,18 @@ ObjProp "Garrett" "Scripts"
 	"Script 2" "SecretSounds"
 	"Script 3" ""
 }
+
+// 4. GasFlame (-249): inherits from TorchFlameYellow (-4777), which mods/thiefee.kpf
+// converts to BlendMode 5 (additive) + RenderType 2 (Unlit) + Bitmap disk. Because
+// GasFlame has its own direct ParticleGroup (untextured disk), it would otherwise
+// inherit BlendMode 5 without the bitmap and render as giant white/magenta/red squares.
+// Attach T2GasFlameFix with +ObjProp (GasFlame has no direct P$Scripts in dark.gam)
+// and leave Don't Inherit FALSE so NDParticleUpdater and StdParticleGroup remain active.
++ObjProp "GasFlame" "Scripts"
+{
+	"Script 0" "T2GasFlameFix"
+	"Script 1" ""
+	"Script 2" ""
+	"Script 3" ""
+	"Don't Inherit" FALSE
+}

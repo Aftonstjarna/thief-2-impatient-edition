@@ -347,4 +347,32 @@ mod tests {
         assert!(gen_txt.contains("StTweqRotate"));
         assert!(gen_txt.contains("PostMessage(dst, turnOn ? \"GoForward\" : \"GoBackward\");"));
     }
+
+    #[test]
+    fn test_gas_flame_fix_wired_in_dml_and_script() {
+        let compat = super::OVERLAY_DMLS
+            .iter()
+            .find(|f| f.kpf_path == "dbmods/99_t2_compat_fix.dml")
+            .expect("99_t2_compat_fix.dml present");
+        let compat_txt = std::str::from_utf8(compat.bytes).expect("valid UTF-8");
+        assert!(compat_txt.contains("+ObjProp \"GasFlame\" \"Scripts\""));
+        assert!(!compat_txt.contains("\nObjProp \"GasFlame\" \"Scripts\""));
+        assert!(compat_txt.contains("\"Script 0\" \"T2GasFlameFix\""));
+        assert!(compat_txt.contains("\"Don't Inherit\" FALSE"));
+
+        let fixes = OVERLAY_SCRIPTS
+            .iter()
+            .find(|s| s.kpf_path == "sq_scripts/T2_Fixes.nut")
+            .expect("T2_Fixes.nut present");
+        let fixes_txt = std::str::from_utf8(fixes.bytes).expect("valid UTF-8");
+        for needle in [
+            "class T2GasFlameFix extends SqRootScript",
+            "\"TorchFlameYellow\"",
+            "\"ND-flameprtB\"",
+            "Property.CopyFrom(self, \"PGLaunchInfo\", arch);",
+            "Property.CopyFrom(self, \"ParticleGroup\", arch);",
+        ] {
+            assert!(fixes_txt.contains(needle), "Missing {} in T2_Fixes.nut", needle);
+        }
+    }
 }

@@ -380,3 +380,77 @@ class T2FLoadup extends SqRootScript
 }
 
 class Loadup extends T2FLoadup {}
+
+// Upgrades GasFlame (-249) to Nightdive's blue flame bitmap (ND-flameprtB) when
+// mods/thiefee.kpf has converted its parent TorchFlameYellow to Bitmap disk + BlendMode 5.
+class T2GasFlameFix extends SqRootScript
+{
+    function ApplyGasFlame(preserveActive)
+    {
+        local torch = Object.Named("TorchFlameYellow");
+        if (torch == 0 || !Property.Possessed(torch, "ParticleGroup"))
+            return;
+        if (Property.Get(torch, "ParticleGroup", "Particle Render Type") != 6)
+            return;
+
+        local arch = Object.Archetype(self);
+        if (arch == 0 || !Object.Exists(arch))
+            return;
+
+        if (!Property.Possessed(arch, "ParticleGroup")
+            || Property.Get(arch, "ParticleGroup", "Particle Render Type") != 6
+            || Property.Get(arch, "ParticleGroup", "bitmap name") != "ND-flameprtB")
+        {
+            if (!Property.Possessed(arch, "PGLaunchInfo"))
+                Property.Add(arch, "PGLaunchInfo");
+            if (!Property.Possessed(arch, "ParticleGroup"))
+                Property.Add(arch, "ParticleGroup");
+
+            Property.SetLocal(arch, "PGLaunchInfo", "Launch Type", 0);
+            Property.SetLocal(arch, "PGLaunchInfo", "Box Min", vector(-0.05, -0.05, 0.0));
+            Property.SetLocal(arch, "PGLaunchInfo", "Box Max", vector(0.05, 0.05, 0.05));
+            Property.SetLocal(arch, "PGLaunchInfo", "Velocity Min", vector(0.0, 0.0, 0.0));
+            Property.SetLocal(arch, "PGLaunchInfo", "Velocity Max", vector(0.0, 0.0, 0.0));
+            Property.SetLocal(arch, "PGLaunchInfo", "Min time", 0.65);
+            Property.SetLocal(arch, "PGLaunchInfo", "Max time", 0.75);
+
+            Property.SetLocal(arch, "ParticleGroup", "Active", true);
+            Property.SetLocal(arch, "ParticleGroup", "Particle Render Type", 6);
+            Property.SetLocal(arch, "ParticleGroup", "Particle Animation", 1);
+            Property.SetLocal(arch, "ParticleGroup", "Particle Group Motion", 3);
+            Property.SetLocal(arch, "ParticleGroup", "bitmap name", "ND-flameprtB");
+            Property.SetLocal(arch, "ParticleGroup", "bm-disk flags", 1);
+            Property.SetLocal(arch, "ParticleGroup", "bm-disk rot (vel, offs, rand)", vector(1.0, 0.2, 0.2));
+            Property.SetLocal(arch, "ParticleGroup", "size of particle", 0.42);
+            Property.SetLocal(arch, "ParticleGroup", "bm-disk grow speed", -0.65);
+            Property.SetLocal(arch, "ParticleGroup", "color (palettized)", 217);
+            Property.SetLocal(arch, "ParticleGroup", "2nd color", 27);
+            Property.SetLocal(arch, "ParticleGroup", "3rd color", 90);
+            Property.SetLocal(arch, "ParticleGroup", "number of particles", 20);
+            Property.SetLocal(arch, "ParticleGroup", "launch period", 1000);
+            Property.SetLocal(arch, "ParticleGroup", "particle fade time", (65534 * 0.4).tointeger());
+            Property.SetLocal(arch, "ParticleGroup", "bm-disk birth time", 0);
+            Property.SetLocal(arch, "ParticleGroup", "gravity vector", vector(0.0, 0.0, 3.0));
+            Property.SetLocal(arch, "ParticleGroup", "particles start launched", true);
+            Property.SetLocal(arch, "ParticleGroup", "always simulate (slow)", true);
+        }
+
+        local wasActive = Property.Possessed(self, "ParticleGroup")
+            ? Property.Get(self, "ParticleGroup", "Active")
+            : true;
+        Property.CopyFrom(self, "PGLaunchInfo", arch);
+        Property.CopyFrom(self, "ParticleGroup", arch);
+        if (preserveActive && !wasActive)
+            Property.SetLocal(self, "ParticleGroup", "Active", false);
+    }
+
+    function OnBeginScript()
+    {
+        ApplyGasFlame(true);
+    }
+
+    function OnTurnOn()
+    {
+        ApplyGasFlame(false);
+    }
+}
