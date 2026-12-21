@@ -350,7 +350,7 @@ class InvisiPotion extends SqRootScript
         if (Object.Exists("M-Invisible") && !Object.HasMetaProperty(player, "M-Invisible"))
             Object.AddMetaProperty(player, "M-Invisible");
 
-        local dur = T2GetTimingSec(self, 20.0);
+        local dur = T2GetTimingSec(self, 10.0);
         PostMessage(player, "StartInvis", dur);
         T2ConsumeStack(self);
     }
@@ -358,59 +358,79 @@ class InvisiPotion extends SqRootScript
 
 class Invisible extends SqRootScript
 {
-    function SetInvis(enable)
+    function ApplyInvis(durSec)
     {
-        if (enable)
+        if (durSec <= 0.0)
+            durSec = 10.0;
+
+        local now = Engine.SimTime();
+        local durMs = (durSec * 1000.0).tointeger();
+
+        if (Property.Possessed(self, "AI_Visibility"))
         {
-            if (Property.Possessed(self, "RenderAlpha"))
-                SetData("OrigAlpha", Property.Get(self, "RenderAlpha"));
-            Property.SetSimple(self, "RenderAlpha", 0.25);
-            if (Property.Possessed(self, "AI_Visibility"))
-            {
-                Property.Set(self, "AI_Visibility", "Exposure rating", 0);
-                Property.Set(self, "AI_Visibility", "Movement rating", 0);
-            }
+            Property.Set(self, "AI_Visibility", "Last update time", now + durMs);
+            Property.Set(self, "AI_Visibility", "Level", 0);
+            Property.Set(self, "AI_Visibility", "Light rating", 0);
+            Property.Set(self, "AI_Visibility", "Movement rating", 0);
+            Property.Set(self, "AI_Visibility", "Exposure rating", 0);
         }
-        else
+
+        Link.DestroyMany("~AIAttack", self, 0);
+        Property.SetSimple(self, "INVISIBLE", -1);
+
+        if (IsDataSet("InvisTimer"))
         {
-            if (IsDataSet("OrigAlpha"))
-            {
-                Property.SetSimple(self, "RenderAlpha", GetData("OrigAlpha"));
-                ClearData("OrigAlpha");
-            }
-            else if (Property.Possessed(self, "RenderAlpha"))
-            {
-                Property.SetSimple(self, "RenderAlpha", 1.0);
-            }
+            try { KillTimer(GetData("InvisTimer")); } catch (e) {}
+            ClearData("InvisTimer");
         }
+        SetData("InvisTimer", SetOneShotTimer("EndPotion", durSec));
+        SetData("InvisActive", 1);
+    }
+
+    function RestoreVis()
+    {
+        if (IsDataSet("InvisTimer"))
+        {
+            try { KillTimer(GetData("InvisTimer")); } catch (e) {}
+            ClearData("InvisTimer");
+        }
+        Property.SetSimple(self, "INVISIBLE", 0);
+        if (Property.Possessed(self, "AI_Visibility"))
+            Property.Set(self, "AI_Visibility", "Last update time", Engine.SimTime());
+        ClearData("InvisActive");
     }
 
     function EndInvis()
     {
-        SetInvis(false);
+        RestoreVis();
         if (Object.Exists("M-Invisible") && Object.HasMetaProperty(self, "M-Invisible"))
             Object.RemoveMetaProperty(self, "M-Invisible");
     }
 
     function OnBeginScript()
     {
-        SetInvis(true);
-        SetOneShotTimer("EndPotion", 20.0);
+        if (!IsDataSet("InvisActive"))
+            ApplyInvis(10.0);
     }
 
     function OnEndScript()
     {
-        SetInvis(false);
+        if (IsDataSet("InvisActive"))
+            RestoreVis();
     }
 
     function OnMessage()
     {
-        if (message().message == "StartInvis")
+        local msgName = message().message;
+        if (msgName == "StartInvis" || msgName == "Invisible")
         {
-            local dur = 20.0;
+            local dur = 10.0;
             try { if (message().data > 0) dur = message().data.tofloat(); } catch (e) {}
-            SetInvis(true);
-            SetOneShotTimer("EndPotion", dur);
+            ApplyInvis(dur);
+        }
+        else if (msgName == "Visible")
+        {
+            EndInvis();
         }
     }
 

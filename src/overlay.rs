@@ -300,4 +300,25 @@ mod tests {
             assert!(txt.contains(&needle), "Missing {}", needle);
         }
     }
+
+    #[test]
+    fn test_t2_gen_invisipotion_matches_retail_gen_osm() {
+        let gen = OVERLAY_SCRIPTS
+            .iter()
+            .find(|s| s.kpf_path == "sq_scripts/T2_Gen.nut")
+            .expect("T2_Gen.nut present");
+        let txt = std::str::from_utf8(gen.bytes).expect("valid UTF-8");
+        for needle in [
+            "Property.SetSimple(self, \"INVISIBLE\", -1)",
+            "Property.SetSimple(self, \"INVISIBLE\", 0)",
+            "\"Last update time\"",
+            "\"Level\"",
+            "\"Light rating\"",
+            "\"Movement rating\"",
+            "\"Exposure rating\"",
+            "Link.DestroyMany(\"~AIAttack\", self, 0)",
+        ] {
+            assert!(txt.contains(needle), "Missing {} in T2_Gen.nut", needle);
+        }
+    }
 }
