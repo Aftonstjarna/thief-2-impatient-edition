@@ -6,9 +6,11 @@
  * Freestanding 64-bit Dark Engine script module (OSM) for
  * Thief: The Dark Project Remastered (KEX engine).
  *
- * Appends Thief II weapons and tools to Nightdive's native in-memory action
- * wheels when Thief II (or a converted FM) loads this module via dark.gam.dml,
- * and restores the original Thief I wheel definitions on ScriptModuleTerm.
+ * Dynamically inspects the loaded gamesys via IObjectSystem::GetObjectNamed
+ * and appends only the Thief II and The Black Parade weapons/tools that exist
+ * in the active mission to Nightdive's native in-memory action wheels.
+ * Restores the original Thief I wheel definitions when returning to Thief I or
+ * unloading via ScriptModuleTerm / DLL_PROCESS_DETACH.
  *
  * Zero CRT / Win32 imports.
  */
@@ -105,77 +107,141 @@ _Static_assert(offsetof(KexWheel, slots) == 0x18, "slots at +0x18");
 
 typedef void (*InitWheelFn)(KexWheel* dst, const KexArrayWheelEntry* src);
 typedef void (*RefDtorFn)(void* obj, int32_t flags);
+typedef int32_t (*ComQueryInterfaceFn)(void* self, const void* riid, void** ppv);
+typedef uint32_t (*ComReleaseFn)(void* self);
+typedef int32_t (*GetObjectNamedFn)(void* self, const char* name);
 
-/* ActionWheel offsets verified in Thief1Remastered.exe */
+/* ActionWheel & IObjectSystem offsets verified in Thief1Remastered.exe */
 enum {
     AW_OFF_WHEELS_DATA  = 0xb0,
     AW_OFF_WHEELS_COUNT = 0xbc,
     AW_OFF_HOVERED0     = 0x240,
     AW_OFF_HOVERED1     = 0x244,
+    OBJ_SYS_SLOT_NAMED  = 12, /* +0x60: IObjectSystem::GetObjectNamed */
     MAX_WHEEL_ENTRIES   = 32,
     MAX_BASE_ENTRIES    = 24
 };
 
 /* ============================================================================
- * Thief II additions
+ * Candidate weapon & tool additions (Thief II + The Black Parade)
  * ============================================================================ */
 
-typedef struct T2WheelAddition {
+enum {
+    WHEEL_WEAPONS = 0,
+    WHEEL_TOOLS   = 1,
+    FLAG_REQUIRE_T2 = 1u /* gate archetypes that also exist unused in T1 dark.gam */
+};
+
+typedef struct WheelCandidate {
+    uint8_t     wheel_idx;
+    uint8_t     flags;
     const char* displayName;
     const char* archetypeName;
     const char* description;
-} T2WheelAddition;
+} WheelCandidate;
 
-static const T2WheelAddition g_t2_weapon_adds[] = {
+static const WheelCandidate g_candidates[] = {
+    /* Thief II weapon */
     {
+        WHEEL_WEAPONS,
+        0,
         "Vine Arrow",
         "VineArrow",
         "Produced by Viktoria's magic. This arrow can take root on grillwork as well as any surface a normal rope arrow could stick in."
-    }
-};
-
-static const T2WheelAddition g_t2_tool_adds[] = {
+    },
+    /* Thief II tools */
     {
+        WHEEL_TOOLS,
+        0,
         "Flare",
         "Flare",
         "Each flare will illuminate your surroundings for a short period of time."
     },
     {
+        WHEEL_TOOLS,
+        0,
         "Flash Mine",
         "FlashMine",
         "This grenade has a proximity sensor, and will produce a blinding flash when approached."
     },
     {
+        WHEEL_TOOLS,
+        0,
         "Invisibility Potion",
         "InvisiPotion",
         "This potion makes you invisible! Beware that it only lasts a few seconds, and does not make you inaudible."
     },
     {
+        WHEEL_TOOLS,
+        0,
         "Slow-fall Potion",
         "SlowFallPotion",
         "This potion arrests some of your downward velocity when taken, and reduces the effect of gravity."
     },
     {
+        WHEEL_TOOLS,
+        0,
         "Scouting Orb",
         "CameraGrenade",
         "Connects to Garrett's mechanical eye using aetheric vibrations when dropped or thrown, allowing him to see from its location. USE key leaves this view."
     },
     {
+        WHEEL_TOOLS,
+        0,
         "Frogbeast Egg",
         "FrogEgg",
         "Smuggled into the city at great expense by Viktoria's agents, these items will burst soggily when thrown and produce a frog-beast, who will ally with you."
     },
     {
+        WHEEL_TOOLS,
+        FLAG_REQUIRE_T2,
         "Explosive Charge",
         "ExplosiveCharge",
         "A Mechanist explosive charge."
     },
     {
+        WHEEL_TOOLS,
+        FLAG_REQUIRE_T2,
         "Healing Fruit",
         "HealingFruit",
         "Restores a small amount of health when eaten."
+    },
+    /* The Black Parade tools (HolySword inherits from Sword and is handled natively) */
+    {
+        WHEEL_TOOLS,
+        0,
+        "Smoke Bomb",
+        "SmokeBomb",
+        "This cheap bomb releases a thin, intoxicating smoke on impact that dulls the senses for a short duration. It is also said to be a rather efficient vermin repellent."
+    },
+    {
+        WHEEL_TOOLS,
+        0,
+        "Disruption Bomb",
+        "DisruptingBomb",
+        "This bomb causes damage to any electric device it collides with in a small radius, resulting in a temporary blackout with electric lights or other effects with various contraptions."
+    },
+    {
+        WHEEL_TOOLS,
+        0,
+        "Spirit Potion",
+        "TrackingPotion",
+        "This strange potion blurs the drinker's connection to the material world. It renders whoever drinks it invisible in bright light for a time, as long as they don't move too fast."
+    },
+    {
+        WHEEL_TOOLS,
+        0,
+        "Strength Potion",
+        "StrengthPotion",
+        "This potion provides you with enhanced strength, enough to carry heavy objects with no hindrance for example. It also makes you easier to spot, so watch out!"
     }
 };
+
+enum {
+    CANDIDATE_COUNT = (int)(sizeof(g_candidates) / sizeof(g_candidates[0]))
+};
+
+_Static_assert(CANDIDATE_COUNT <= 31, "g_candidates must fit in uint32_t bitmask");
 
 /* ============================================================================
  * Module state
@@ -189,12 +255,15 @@ static KexArrayWheelEntry* g_weapon_wheel_defs = 0;
 static KexArrayWheelEntry* g_tool_wheel_defs   = 0;
 static InitWheelFn         g_init_wheel_fn     = 0;
 static uint8_t**           g_action_wheel_ptr  = 0;
+static void**              g_app_agg_ptr       = 0;
+static const void*         g_iid_obj_sys       = 0;
 
 static KexWheelEntry      g_t2_weapons[MAX_WHEEL_ENTRIES];
 static KexWheelEntry      g_t2_tools[MAX_WHEEL_ENTRIES];
 static KexArrayWheelEntry g_t2_weapon_arr = { g_t2_weapons, MAX_WHEEL_ENTRIES, 0, MAX_WHEEL_ENTRIES, 0 };
 static KexArrayWheelEntry g_t2_tool_arr   = { g_t2_tools,   MAX_WHEEL_ENTRIES, 0, MAX_WHEEL_ENTRIES, 0 };
 static int                g_applied       = 0;
+static uint32_t           g_applied_mask  = 0;
 
 /* ============================================================================
  * Freestanding helpers
@@ -212,6 +281,17 @@ static char ascii_tolower(char c) {
         return (char)(c + ('a' - 'A'));
     }
     return c;
+}
+
+static int str_eq(const char* a, const char* b) {
+    if (!a || !b) {
+        return 0;
+    }
+    while (*a != '\0' && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
 }
 
 static int str_ieq(const char* a, const char* b) {
@@ -460,12 +540,108 @@ static int resolve_engine_symbols(IScriptMan* sm) {
         return 0;
     }
 
+    /* Sig 3: g_pAppAgg + IID_IObjectSystem query in UpdateWheelCounts (53 bytes at 0x14047f4cf) */
+    static const uint8_t sig3[53] = {
+        0x48, 0x8b, 0xe9,
+        0x45, 0x33, 0xe4,
+        0x48, 0x8b, 0x0d, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0x85, 0xc9,
+        0x74, 0x20,
+        0x48, 0x8b, 0x01,
+        0x4c, 0x8d, 0x84, 0x24, 0x90, 0x00, 0x00, 0x00,
+        0x48, 0x8d, 0x15, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0x10,
+        0x85, 0xc0,
+        0x4c, 0x8b, 0xb4, 0x24, 0x90, 0x00, 0x00, 0x00,
+        0x74, 0x03,
+        0x4d, 0x8b, 0xf4
+    };
+    static const uint8_t mask3[53] = {
+        1, 1, 1,
+        1, 1, 1,
+        1, 1, 1, 0, 0, 0, 0,
+        1, 1, 1,
+        1, 1,
+        1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 0, 0, 0, 0,
+        1, 1,
+        1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1,
+        1, 1, 1
+    };
+
+    const uint8_t* m3 = aob_find_unique(text_start, text_size, sig3, mask3, sizeof(sig3));
+    if (!m3) {
+        if (g_mprintf) {
+            g_mprintf("[T2Wheel] IObjectSystem query signature not matched (or ambiguous); wheels unchanged.\n");
+        }
+        return 0;
+    }
+
     g_weapon_wheel_defs = (KexArrayWheelEntry*)resolve_rip_rel(m1 + 3, 4);
     g_tool_wheel_defs   = (KexArrayWheelEntry*)resolve_rip_rel(m1 + 22, 4);
     g_init_wheel_fn     = (InitWheelFn)fn0;
     g_action_wheel_ptr  = (uint8_t**)resolve_rip_rel(m2 + 3, 4);
+    g_app_agg_ptr       = (void**)resolve_rip_rel(m3 + 9, 4);
+    g_iid_obj_sys       = (const void*)resolve_rip_rel(m3 + 32, 4);
 
-    return (g_weapon_wheel_defs && g_tool_wheel_defs && g_init_wheel_fn && g_action_wheel_ptr);
+    return (
+        g_weapon_wheel_defs &&
+        g_tool_wheel_defs &&
+        g_init_wheel_fn &&
+        g_action_wheel_ptr &&
+        g_app_agg_ptr &&
+        g_iid_obj_sys
+    );
+}
+
+/* ============================================================================
+ * IObjectSystem gamesys probing
+ * ============================================================================ */
+
+static void* acquire_object_system(void) {
+    if (!g_app_agg_ptr || !g_iid_obj_sys) {
+        return 0;
+    }
+    void* agg = *g_app_agg_ptr;
+    if (!agg) {
+        return 0;
+    }
+    void** vtbl = *(void***)agg;
+    if (!vtbl || !vtbl[0]) {
+        return 0;
+    }
+    void* obj_sys = 0;
+    ComQueryInterfaceFn qi = (ComQueryInterfaceFn)vtbl[0];
+    if (qi(agg, g_iid_obj_sys, &obj_sys) != 0) {
+        return 0;
+    }
+    return obj_sys;
+}
+
+static void release_com_object(void* obj) {
+    if (!obj) {
+        return;
+    }
+    void** vtbl = *(void***)obj;
+    if (vtbl && vtbl[2]) {
+        ComReleaseFn rel = (ComReleaseFn)vtbl[2];
+        rel(obj);
+    }
+}
+
+static int obj_sys_has_archetype(void* obj_sys, const char* name) {
+    if (!obj_sys || !name) {
+        return 0;
+    }
+    void** vtbl = *(void***)obj_sys;
+    if (!vtbl || !vtbl[OBJ_SYS_SLOT_NAMED]) {
+        return 0;
+    }
+    GetObjectNamedFn get_named = (GetObjectNamedFn)vtbl[OBJ_SYS_SLOT_NAMED];
+    return get_named(obj_sys, name) != 0;
 }
 
 /* ============================================================================
@@ -528,24 +704,24 @@ static void init_entry_from_existing(KexWheelEntry* dst, const KexWheelEntry* sr
     dst->isDynamic          = src->isDynamic;
 }
 
-static void init_entry_from_add(KexWheelEntry* dst, const T2WheelAddition* add) {
+static void init_entry_from_candidate(KexWheelEntry* dst, const WheelCandidate* c) {
     zero_bytes(dst, sizeof(*dst));
-    dst->displayName.data   = add->displayName;
-    dst->displayName.len    = str_len(add->displayName);
-    dst->archetypeName.data = add->archetypeName;
-    dst->archetypeName.len  = str_len(add->archetypeName);
-    dst->description.data   = add->description;
-    dst->description.len    = str_len(add->description);
+    dst->displayName.data   = c->displayName;
+    dst->displayName.len    = str_len(c->displayName);
+    dst->archetypeName.data = c->archetypeName;
+    dst->archetypeName.len  = str_len(c->archetypeName);
+    dst->description.data   = c->description;
+    dst->description.len    = str_len(c->description);
     dst->objId              = 0;
     dst->count              = 0;
     dst->isDynamic          = 0;
 }
 
-static uint32_t build_merged_array(
+static uint32_t build_merged_for_wheel(
     KexWheelEntry* out_buf,
     const KexArrayWheelEntry* base_arr,
-    const T2WheelAddition* adds,
-    size_t add_count
+    uint8_t wheel_idx,
+    uint32_t active_mask
 ) {
     uint32_t base_n = base_arr->count;
     if (!base_arr->data || base_n == 0 || base_n > MAX_BASE_ENTRIES) {
@@ -557,68 +733,29 @@ static uint32_t build_merged_array(
         init_entry_from_existing(&out_buf[out_n++], &base_arr->data[i]);
     }
 
-    for (size_t a = 0; a < add_count; ++a) {
+    for (int idx = 0; idx < CANDIDATE_COUNT; ++idx) {
+        if ((active_mask & (1u << (uint32_t)idx)) == 0) {
+            continue;
+        }
+        if (g_candidates[idx].wheel_idx != wheel_idx) {
+            continue;
+        }
         if (out_n >= MAX_WHEEL_ENTRIES) {
             break;
         }
         int exists = 0;
         for (uint32_t i = 0; i < out_n; ++i) {
-            if (str_ieq(out_buf[i].archetypeName.data, adds[a].archetypeName)) {
+            if (str_ieq(out_buf[i].archetypeName.data, g_candidates[idx].archetypeName)) {
                 exists = 1;
                 break;
             }
         }
         if (!exists) {
-            init_entry_from_add(&out_buf[out_n++], &adds[a]);
+            init_entry_from_candidate(&out_buf[out_n++], &g_candidates[idx]);
         }
     }
 
     return out_n;
-}
-
-static void apply_t2_wheels(void) {
-    if (!g_weapon_wheel_defs || !g_tool_wheel_defs || !g_action_wheel_ptr) {
-        return;
-    }
-    uint8_t* aw = *g_action_wheel_ptr;
-    if (!aw) {
-        if (g_mprintf) {
-            g_mprintf("[T2Wheel] g_actionWheel is NULL; skipping wheel update.\n");
-        }
-        return;
-    }
-
-    uint32_t w_count = build_merged_array(
-        g_t2_weapons,
-        g_weapon_wheel_defs,
-        g_t2_weapon_adds,
-        sizeof(g_t2_weapon_adds) / sizeof(g_t2_weapon_adds[0])
-    );
-    uint32_t t_count = build_merged_array(
-        g_t2_tools,
-        g_tool_wheel_defs,
-        g_t2_tool_adds,
-        sizeof(g_t2_tool_adds) / sizeof(g_t2_tool_adds[0])
-    );
-
-    if (w_count == 0 || t_count == 0) {
-        if (g_mprintf) {
-            g_mprintf("[T2Wheel] Unexpected base wheel counts (weapons=%u tools=%u); aborting.\n", w_count, t_count);
-        }
-        return;
-    }
-
-    g_t2_weapon_arr.count = w_count;
-    g_t2_tool_arr.count   = t_count;
-
-    int ok_w = replace_wheel(aw, 0, &g_t2_weapon_arr);
-    int ok_t = replace_wheel(aw, 1, &g_t2_tool_arr);
-    if (ok_w || ok_t) {
-        g_applied = 1;
-        if (g_mprintf) {
-            g_mprintf("[T2Wheel] Applied Thief II wheels (weapons=%u, tools=%u).\n", w_count, t_count);
-        }
-    }
 }
 
 static void restore_t1_wheels(void) {
@@ -633,11 +770,75 @@ static void restore_t1_wheels(void) {
             g_mprintf("[T2Wheel] Restored Thief I wheels.\n");
         }
     }
-    g_applied = 0;
+    g_applied      = 0;
+    g_applied_mask = 0;
+}
+
+static void sync_wheels_for_gamesys(void) {
+    if (!g_weapon_wheel_defs || !g_tool_wheel_defs || !g_action_wheel_ptr) {
+        return;
+    }
+    uint8_t* aw = *g_action_wheel_ptr;
+    if (!aw) {
+        if (g_mprintf) {
+            g_mprintf("[T2Wheel] g_actionWheel is NULL; skipping wheel update.\n");
+        }
+        return;
+    }
+
+    void* obj_sys = acquire_object_system();
+    if (!obj_sys) {
+        return;
+    }
+
+    int has_t2 = obj_sys_has_archetype(obj_sys, "Flare") || obj_sys_has_archetype(obj_sys, "VineArrow");
+    uint32_t active_mask = 0;
+    for (int idx = 0; idx < CANDIDATE_COUNT; ++idx) {
+        if ((g_candidates[idx].flags & FLAG_REQUIRE_T2) && !has_t2) {
+            continue;
+        }
+        if (obj_sys_has_archetype(obj_sys, g_candidates[idx].archetypeName)) {
+            active_mask |= (1u << (uint32_t)idx);
+        }
+    }
+    release_com_object(obj_sys);
+
+    if (active_mask == g_applied_mask) {
+        return;
+    }
+
+    if (active_mask == 0) {
+        if (g_applied) {
+            restore_t1_wheels();
+        }
+        return;
+    }
+
+    uint32_t w_count = build_merged_for_wheel(g_t2_weapons, g_weapon_wheel_defs, WHEEL_WEAPONS, active_mask);
+    uint32_t t_count = build_merged_for_wheel(g_t2_tools, g_tool_wheel_defs, WHEEL_TOOLS, active_mask);
+    if (w_count == 0 || t_count == 0) {
+        if (g_mprintf) {
+            g_mprintf("[T2Wheel] Unexpected base wheel counts (weapons=%u tools=%u); aborting.\n", w_count, t_count);
+        }
+        return;
+    }
+
+    g_t2_weapon_arr.count = w_count;
+    g_t2_tool_arr.count   = t_count;
+
+    int ok_w = replace_wheel(aw, 0, &g_t2_weapon_arr);
+    int ok_t = replace_wheel(aw, 1, &g_t2_tool_arr);
+    if (ok_w || ok_t) {
+        g_applied      = 1;
+        g_applied_mask = active_mask;
+        if (g_mprintf) {
+            g_mprintf("[T2Wheel] Synced wheels for active gamesys (weapons=%u, tools=%u, mask=0x%x).\n", w_count, t_count, active_mask);
+        }
+    }
 }
 
 /* ============================================================================
- * Minimal dummy IScript class + IScriptModule
+ * Minimal IScript class + IScriptModule
  * ============================================================================ */
 
 typedef struct T2WheelScriptObj {
@@ -677,12 +878,18 @@ static const char* scr_get_class_name(IScript* self) {
 
 static int32_t scr_receive_message(IScript* self, sScrMsg* msg, sMultiParm* reply, int32_t trace) {
     (void)self;
-    (void)msg;
     (void)trace;
     if (reply) {
         reply->val.raw = 0;
         reply->type = kMT_Undef;
         reply->pad = 0;
+    }
+    if (msg && msg->message) {
+        if (str_eq(msg->message, "BeginScript")
+            || str_eq(msg->message, "DatabasePostLoad")
+            || str_eq(msg->message, "Sim")) {
+            sync_wheels_for_gamesys();
+        }
     }
     return 0;
 }
@@ -853,7 +1060,7 @@ __declspec(dllexport) int ScriptModuleInit(
     }
 
     if (resolve_engine_symbols(g_script_man)) {
-        apply_t2_wheels();
+        sync_wheels_for_gamesys();
     }
 
     if (ppModule) {

@@ -56,6 +56,22 @@ pub static STOCK_DARK_GAM_DML: &[u8] = include_bytes!("../assets/meta/stock_dark
 pub static T2WHEEL_DLL_NAME: &str = "t2wheel-windows-x86_64.dll";
 pub static T2WHEEL_DLL_BYTES: &[u8] = include_bytes!("../assets/native/t2wheel-windows-x86_64.dll");
 
+pub static T2WHEEL_MOD_KPF_NAME: &str = "t2wheel.kpf";
+pub static T2WHEEL_MOD_FILES: &[OverlayFile] = &[
+    OverlayFile {
+        kpf_path: "modinfo.json",
+        bytes: include_bytes!("../assets/t2wheel_mod/modinfo.json"),
+    },
+    OverlayFile {
+        kpf_path: "miss_all.dml",
+        bytes: include_bytes!("../assets/t2wheel_mod/miss_all.dml"),
+    },
+    OverlayFile {
+        kpf_path: "sq_scripts/t2wheel_tp.nut",
+        bytes: include_bytes!("../assets/t2wheel_mod/sq_scripts/t2wheel_tp.nut"),
+    },
+];
+
 #[cfg(test)]
 mod tests {
     use super::OVERLAY_SCRIPTS;
@@ -160,6 +176,38 @@ mod tests {
         assert_eq!(machine, 0x8664);
         assert!(b.windows(b"ScriptModuleInit".len()).any(|w| w == b"ScriptModuleInit"));
         assert!(b.windows(b"ScriptModuleTerm".len()).any(|w| w == b"ScriptModuleTerm"));
+        assert!(b.windows(b"SmokeBomb".len()).any(|w| w == b"SmokeBomb"));
+        assert!(b.windows(b"DisruptingBomb".len()).any(|w| w == b"DisruptingBomb"));
+        assert!(b.windows(b"TrackingPotion".len()).any(|w| w == b"TrackingPotion"));
+        assert!(b.windows(b"StrengthPotion".len()).any(|w| w == b"StrengthPotion"));
+    }
+
+    #[test]
+    fn test_t2wheel_mod_registers_t2_and_tbp_entries() {
+        let sync = super::T2WHEEL_MOD_FILES
+            .iter()
+            .find(|f| f.kpf_path == "sq_scripts/t2wheel_tp.nut")
+            .expect("t2wheel_tp.nut present");
+        let txt = std::str::from_utf8(sync.bytes).expect("valid UTF-8");
+        for key in [
+            "t2_vinearrow",
+            "t2_flare",
+            "t2_flashmine",
+            "t2_invispotion",
+            "t2_slowfall",
+            "t2_scoutorb",
+            "t2_frogegg",
+            "t2_explosivecharge",
+            "t2_healingfruit",
+            "tbp_smokebomb",
+            "tbp_disruption",
+            "tbp_tracking",
+            "tbp_strength",
+        ] {
+            let needle = format!("::TPWheelRegistry[\"{}\"]", key);
+            assert!(txt.contains(&needle), "Missing {} in t2wheel_tp.nut", needle);
+        }
+        assert!(txt.contains("key = \"tp_smokebomb\""));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::ffmpeg::{convert_movies_parallel, extract_mission_thumbs_only, MovieJ
 use crate::imgconv::{dds_to_png, make_campaign_image_png, resize_png_to_thumb};
 use crate::overlay::{
     OVERLAY_DMLS, OVERLAY_MATERIALS, OVERLAY_META, OVERLAY_SCRIPTS, STOCK_DARK_GAM_DML,
-    T2WHEEL_DLL_BYTES, T2WHEEL_DLL_NAME,
+    T2WHEEL_DLL_BYTES, T2WHEEL_DLL_NAME, T2WHEEL_MOD_FILES, T2WHEEL_MOD_KPF_NAME,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -942,6 +942,22 @@ pub(crate) fn write_and_verify_kpf<F: FnMut(f32, &str)>(
     Ok(report)
 }
 
+pub fn build_t2wheel_mod_kpf_bytes() -> Result<Vec<u8>, String> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for f in T2WHEEL_MOD_FILES {
+            zw.start_file(f.kpf_path, opts)
+                .map_err(|e| format!("Start {}: {}", f.kpf_path, e))?;
+            zw.write_all(f.bytes)
+                .map_err(|e| format!("Write {}: {}", f.kpf_path, e))?;
+        }
+        zw.finish().map_err(|e| format!("Finish t2wheel.kpf: {}", e))?;
+    }
+    Ok(cursor.into_inner())
+}
+
 pub fn install_t2wheel_dll(remaster_dir: &Path) -> Result<(PathBuf, bool), String> {
     let dest = remaster_dir.join(T2WHEEL_DLL_NAME);
     if let Ok(existing) = fs::read(&dest) {
@@ -950,6 +966,22 @@ pub fn install_t2wheel_dll(remaster_dir: &Path) -> Result<(PathBuf, bool), Strin
         }
     }
     fs::write(&dest, T2WHEEL_DLL_BYTES)
+        .map_err(|e| format!("Write {}: {}", dest.display(), e))?;
+    Ok((dest, true))
+}
+
+pub fn install_t2wheel_mod_kpf(remaster_dir: &Path) -> Result<(PathBuf, bool), String> {
+    let mods_dir = remaster_dir.join("mods");
+    fs::create_dir_all(&mods_dir)
+        .map_err(|e| format!("Create {}: {}", mods_dir.display(), e))?;
+    let dest = mods_dir.join(T2WHEEL_MOD_KPF_NAME);
+    let kpf_bytes = build_t2wheel_mod_kpf_bytes()?;
+    if let Ok(existing) = fs::read(&dest) {
+        if existing == kpf_bytes {
+            return Ok((dest, false));
+        }
+    }
+    fs::write(&dest, &kpf_bytes)
         .map_err(|e| format!("Write {}: {}", dest.display(), e))?;
     Ok((dest, true))
 }
@@ -990,6 +1022,10 @@ pub fn build_thief2_kpf<F: FnMut(f32, &str) + Send>(
         let (dll_path, wrote) = install_t2wheel_dll(&cfg.remaster_dir)?;
         if wrote {
             on_progress(0.95, &format!("Installed {}", dll_path.display()));
+        }
+        let (mod_path, mod_wrote) = install_t2wheel_mod_kpf(&cfg.remaster_dir)?;
+        if mod_wrote {
+            on_progress(0.95, &format!("Installed {}", mod_path.display()));
         }
     }
 
@@ -1186,6 +1222,22 @@ mod tests {
         let (_, wrote3) = install_t2wheel_dll(&tmp).expect("overwrite stale");
         assert!(wrote3);
         assert_eq!(fs::read(&p1).unwrap(), T2WHEEL_DLL_BYTES);
+
+        let (m1, mw1) = install_t2wheel_mod_kpf(&tmp).expect("install mod kpf");
+        assert!(mw1);
+        let (m2, mw2) = install_t2wheel_mod_kpf(&tmp).expect("idempotent mod kpf");
+        assert!(!mw2);
+        assert_eq!(m1, m2);
+
+        let mut za = ZipArchive::new(File::open(&m1).unwrap()).unwrap();
+        assert_eq!(za.len(), 3);
+        for i in 0..za.len() {
+            let e = za.by_index(i).unwrap();
+            assert_eq!(e.compression(), CompressionMethod::Stored);
+        }
+        assert!(za.by_name("modinfo.json").is_ok());
+        assert!(za.by_name("miss_all.dml").is_ok());
+        assert!(za.by_name("sq_scripts/t2wheel_tp.nut").is_ok());
 
         let _ = fs::remove_dir_all(&tmp);
     }

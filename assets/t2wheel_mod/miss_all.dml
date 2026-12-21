@@ -1,0 +1,13 @@
+DML1
+
+#script "t2wheel"
+#script "squirrel"
+
+Create "Marker" "T2WheelHostMarker"
+{
+	+ObjProp "Scripts"
+	{
+		"Script 0" "T2WheelModule"
+		"Script 1" "T2WheelTpSync"
+	}
+}
