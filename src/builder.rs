@@ -162,26 +162,34 @@ pub fn crf_prefix(crf_stem_lower: &str) -> Option<&'static str> {
     }
 }
 
-fn load_kpf_catalog(path: Option<PathBuf>) -> HashMap<String, (u64, u32)> {
+fn load_kpf_catalog_with_indices(
+    path: Option<&Path>,
+) -> (HashMap<String, (u64, u32)>, HashMap<String, usize>) {
     let mut map = HashMap::new();
+    let mut indices = HashMap::new();
     let Some(p) = path else {
-        return map;
+        return (map, indices);
     };
-    let Ok(f) = File::open(&p) else {
-        return map;
+    let Ok(f) = File::open(p) else {
+        return (map, indices);
     };
     let Ok(mut za) = ZipArchive::new(f) else {
-        return map;
+        return (map, indices);
     };
     for i in 0..za.len() {
         if let Ok(e) = za.by_index_raw(i) {
             if !e.is_dir() {
                 let norm = e.name().replace('\\', "/").to_ascii_lowercase();
-                map.insert(norm, (e.size(), e.crc32()));
+                map.insert(norm.clone(), (e.size(), e.crc32()));
+                indices.insert(norm, i);
             }
         }
     }
-    map
+    (map, indices)
+}
+
+fn load_kpf_catalog(path: Option<PathBuf>) -> HashMap<String, (u64, u32)> {
+    load_kpf_catalog_with_indices(path.as_deref()).0
 }
 
 pub(crate) fn add_zip_or_crf(
@@ -471,6 +479,133 @@ fn patch_recessed_bay_door_bin(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+fn is_t2_flipped_sconce_bin(low: &str) -> bool {
+    matches!(
+        low,
+        "obj/newt01.bin"
+            | "obj/newt02.bin"
+            | "obj/newt03.bin"
+            | "obj/newt04.bin"
+            | "obj/newt05.bin"
+    )
+}
+
+/// Rotates a static single-subobject, single-node LGMD v4 model 180 degrees around Z
+/// `(x, y, z) -> (-x, -y, z)`. Under this rotation triangle winding (`det = +1`) and
+/// polygon plane distances `d = n · p` are invariant.
+fn rotate_lgmd_v4_z180(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 122 || &bytes[0..4] != b"LGMD" || read_u32_le(bytes, 4) != 4 {
+        return None;
+    }
+    let nv = read_u16_le(bytes, 62) as usize;
+    let nvhots = bytes[68] as usize;
+    let nobjs = bytes[69] as usize;
+    if nobjs != 1 {
+        return None;
+    }
+
+    let obj_o = read_u32_le(bytes, 70) as usize;
+    let vhot_o = read_u32_le(bytes, 82) as usize;
+    let pt_o = read_u32_le(bytes, 86) as usize;
+    let lgt_o = read_u32_le(bytes, 90) as usize;
+    let norm_o = read_u32_le(bytes, 94) as usize;
+    let pgon_o = read_u32_le(bytes, 98) as usize;
+    let node_o = read_u32_le(bytes, 102) as usize;
+    let mod_sz = read_u32_le(bytes, 106) as usize;
+
+    let obj_end = obj_o.checked_add(93)?;
+    let vhot_end = vhot_o.checked_add(nvhots.checked_mul(16)?)?;
+    let pt_end = pt_o.checked_add(nv.checked_mul(12)?)?;
+    let node_hdr_end = node_o.checked_add(22)?;
+    if obj_end > bytes.len()
+        || vhot_end > pt_o
+        || pt_end > lgt_o
+        || lgt_o > norm_o
+        || !(norm_o - lgt_o).is_multiple_of(8)
+        || norm_o > pgon_o
+        || !(pgon_o - norm_o).is_multiple_of(12)
+        || pgon_o > node_o
+        || node_hdr_end > mod_sz
+        || mod_sz > bytes.len()
+    {
+        return None;
+    }
+
+    // Require static subobject 0 with zero transform and single MD_NODE_RAW node.
+    if bytes[obj_o + 8] != 0 || !bytes[obj_o + 21..obj_o + 69].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let node_cnt = read_u16_le(bytes, node_o + 20) as usize;
+    if bytes[node_o] != 4 || node_hdr_end.checked_add(node_cnt.checked_mul(2)?)? != mod_sz {
+        return None;
+    }
+
+    let neg_f32 = |buf: &mut [u8], off: usize| {
+        let v = -read_f32_le(buf, off);
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let neg_s10 = |v: u32| -> u32 {
+        let raw = (v & 0x3ff) as i32;
+        let signed = if raw >= 512 { raw - 1024 } else { raw };
+        ((-signed).clamp(-511, 511) as u32) & 0x3ff
+    };
+
+    let mut out = bytes.to_vec();
+
+    // Header bbox_max (24..36) and bbox_min (36..48): swap and negate X/Y, preserve Z.
+    let old_bmax_x = read_f32_le(&out, 24);
+    let old_bmax_y = read_f32_le(&out, 28);
+    let old_bmin_x = read_f32_le(&out, 36);
+    let old_bmin_y = read_f32_le(&out, 40);
+    out[24..28].copy_from_slice(&(-old_bmin_x).to_le_bytes());
+    out[28..32].copy_from_slice(&(-old_bmin_y).to_le_bytes());
+    out[36..40].copy_from_slice(&(-old_bmax_x).to_le_bytes());
+    out[40..44].copy_from_slice(&(-old_bmax_y).to_le_bytes());
+
+    // Header center (48..60).
+    neg_f32(&mut out, 48);
+    neg_f32(&mut out, 52);
+
+    // VHots: u32 id + (f32 x, y, z).
+    for i in 0..nvhots {
+        let off = vhot_o + i * 16;
+        neg_f32(&mut out, off + 4);
+        neg_f32(&mut out, off + 8);
+    }
+
+    // Vertices: (f32 x, y, z).
+    for i in 0..nv {
+        let off = pt_o + i * 12;
+        neg_f32(&mut out, off);
+        neg_f32(&mut out, off + 4);
+    }
+
+    // Lights: u16 mat, u16 pt, u32 packed 10-10-10 normal (X: 22..31, Y: 12..21, Z: 2..11).
+    let light_cnt = (norm_o - lgt_o) / 8;
+    for i in 0..light_cnt {
+        let off = lgt_o + i * 8 + 4;
+        let packed = read_u32_le(&out, off);
+        let nx = neg_s10(packed >> 22);
+        let ny = neg_s10(packed >> 12);
+        let new_packed = (nx << 22) | (ny << 12) | (packed & 0xfff);
+        out[off..off + 4].copy_from_slice(&new_packed.to_le_bytes());
+    }
+
+    // Polygon normals: (f32 nx, ny, nz).
+    let norm_cnt = (pgon_o - norm_o) / 12;
+    for i in 0..norm_cnt {
+        let off = norm_o + i * 12;
+        neg_f32(&mut out, off);
+        neg_f32(&mut out, off + 4);
+    }
+
+    // MD_NODE_RAW bounding sphere center (node_o + 4..node_o + 12).
+    neg_f32(&mut out, node_o + 4);
+    neg_f32(&mut out, node_o + 8);
+
+    Some(out)
+}
+
 pub(crate) fn is_authoring_junk(low: &str) -> bool {
     let junk_exts = [
         ".jbf", ".psd", ".exe", ".bat", ".1", ".foparchn", ".rc", ".lst", ".ind", ".map", ".mjo",
@@ -546,15 +681,40 @@ pub(crate) struct RemasterCatalogs {
     thief: HashMap<String, (u64, u32)>,
     thiefee: HashMap<String, (u64, u32)>,
     mods_thiefee: HashMap<String, (u64, u32)>,
+    mods_thiefee_path: Option<PathBuf>,
+    mods_thiefee_idx: HashMap<String, usize>,
 }
 
 impl RemasterCatalogs {
     pub(crate) fn load(remaster_dir: &Path) -> Self {
+        let mods_thiefee_path = find_ci_path(remaster_dir, &["mods", "thiefee.kpf"]);
+        let (mods_thiefee, mods_thiefee_idx) =
+            load_kpf_catalog_with_indices(mods_thiefee_path.as_deref());
         Self {
             thief: load_kpf_catalog(find_ci_path(remaster_dir, &["thief.kpf"])),
             thiefee: load_kpf_catalog(find_ci_path(remaster_dir, &["thiefee.kpf"])),
-            mods_thiefee: load_kpf_catalog(find_ci_path(remaster_dir, &["mods", "thiefee.kpf"])),
+            mods_thiefee,
+            mods_thiefee_path,
+            mods_thiefee_idx,
         }
+    }
+
+    fn read_mods_thiefee_entry(
+        &self,
+        low: &str,
+        opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+    ) -> Option<Vec<u8>> {
+        let zip_path = self.mods_thiefee_path.clone()?;
+        let idx = *self.mods_thiefee_idx.get(low)?;
+        let (size, crc) = *self.mods_thiefee.get(low)?;
+        SourceEntry::ZipIdx {
+            zip_path,
+            idx,
+            size,
+            crc,
+        }
+        .read_bytes(opened_zips)
+        .ok()
     }
 
     pub(crate) fn contains_any(&self, low: &str) -> bool {
@@ -725,6 +885,9 @@ fn drop_tier2_hd_model(
     cats: &RemasterCatalogs,
     _opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
 ) -> bool {
+    if is_t2_flipped_sconce_bin(low) {
+        return false;
+    }
     (low.starts_with("mesh/") || (low.starts_with("obj/") && low.ends_with(".bin")))
         && cats.mods_thiefee.contains_key(low)
 }
@@ -1039,6 +1202,15 @@ pub(crate) fn filter_and_transform_entries(
             let raw = item.src.read_bytes(opened_zips)?;
             if let Some(patched) = patch_recessed_bay_door_bin(&raw) {
                 stage_memory(&mut filtered, item.canon_path, patched);
+                continue;
+            }
+        }
+        if opts.unshadow_tier2 && is_t2_flipped_sconce_bin(&low) {
+            if let Some(rotated) = cats
+                .read_mods_thiefee_entry(&low, opened_zips)
+                .and_then(|ee| rotate_lgmd_v4_z180(&ee))
+            {
+                stage_memory(&mut filtered, item.canon_path, rotated);
                 continue;
             }
         }
@@ -1709,5 +1881,207 @@ mod tests {
         assert_eq!(dec.get_pixel(1, 0).0, [230, 210, 160, 255]);
         assert_eq!(dec.get_pixel(0, 1).0, [230, 210, 160, 255]);
         assert_eq!(dec.get_pixel(1, 1).0, [55, 65, 75, 255]);
+    }
+
+    fn make_test_single_node_lgmd_v4() -> Vec<u8> {
+        let obj_o = 132usize;
+        let vhot_o = obj_o + 93;
+        let pt_o = vhot_o + 16; // 1 vhot
+        let lgt_o = pt_o + 12; // 1 vertex
+        let norm_o = lgt_o + 8; // 1 light
+        let pgon_o = norm_o + 12; // 1 normal
+        let node_o = pgon_o; // 0 pgons
+        let mod_sz = node_o + 22;
+
+        let mut b = vec![0u8; mod_sz];
+        b[0..4].copy_from_slice(b"LGMD");
+        b[4..8].copy_from_slice(&4u32.to_le_bytes());
+        // bbox_max: (0.6, 0.2, 1.5), bbox_min: (-0.4, -0.5, -1.2), center: (0.1, -0.2, 0.3)
+        for (off, val) in [
+            (24usize, 0.6_f32),
+            (28, 0.2),
+            (32, 1.5),
+            (36, -0.4),
+            (40, -0.5),
+            (44, -1.2),
+            (48, 0.1),
+            (52, -0.2),
+            (56, 0.3),
+        ] {
+            b[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        b[60..62].copy_from_slice(&0u16.to_le_bytes()); // npg
+        b[62..64].copy_from_slice(&1u16.to_le_bytes()); // nv
+        b[68] = 1; // nvhots
+        b[69] = 1; // nobjs
+        b[70..74].copy_from_slice(&(obj_o as u32).to_le_bytes());
+        b[82..86].copy_from_slice(&(vhot_o as u32).to_le_bytes());
+        b[86..90].copy_from_slice(&(pt_o as u32).to_le_bytes());
+        b[90..94].copy_from_slice(&(lgt_o as u32).to_le_bytes());
+        b[94..98].copy_from_slice(&(norm_o as u32).to_le_bytes());
+        b[98..102].copy_from_slice(&(pgon_o as u32).to_le_bytes());
+        b[102..106].copy_from_slice(&(node_o as u32).to_le_bytes());
+        b[106..110].copy_from_slice(&(mod_sz as u32).to_le_bytes());
+
+        // Subobject 0 stays type 0 with zero xform.
+        // VHot 1 at (-0.35, 0.05, 1.25).
+        b[vhot_o..vhot_o + 4].copy_from_slice(&1u32.to_le_bytes());
+        b[vhot_o + 4..vhot_o + 8].copy_from_slice(&(-0.35_f32).to_le_bytes());
+        b[vhot_o + 8..vhot_o + 12].copy_from_slice(&(0.05_f32).to_le_bytes());
+        b[vhot_o + 12..vhot_o + 16].copy_from_slice(&(1.25_f32).to_le_bytes());
+
+        // Vertex 0 at (0.25, -0.75, 0.5).
+        b[pt_o..pt_o + 4].copy_from_slice(&(0.25_f32).to_le_bytes());
+        b[pt_o + 4..pt_o + 8].copy_from_slice(&(-0.75_f32).to_le_bytes());
+        b[pt_o + 8..pt_o + 12].copy_from_slice(&(0.5_f32).to_le_bytes());
+
+        // Light 0 packed 10-10-10 normal: x=+100, y=-200, z=+300, low2=1.
+        let sx = 100u32 & 0x3ff;
+        let sy = (-200i32 as u32) & 0x3ff;
+        let sz = 300u32 & 0x3ff;
+        let packed = (sx << 22) | (sy << 12) | (sz << 2) | 1;
+        b[lgt_o + 4..lgt_o + 8].copy_from_slice(&packed.to_le_bytes());
+
+        // Normal 0 at (-0.8, 0.6, 0.0).
+        b[norm_o..norm_o + 4].copy_from_slice(&(-0.8_f32).to_le_bytes());
+        b[norm_o + 4..norm_o + 8].copy_from_slice(&(0.6_f32).to_le_bytes());
+        b[norm_o + 8..norm_o + 12].copy_from_slice(&(0.0_f32).to_le_bytes());
+
+        // MD_NODE_RAW with sphere center (0.2, -0.3, 0.4), radius 1.7, count 0.
+        b[node_o] = 4;
+        b[node_o + 4..node_o + 8].copy_from_slice(&(0.2_f32).to_le_bytes());
+        b[node_o + 8..node_o + 12].copy_from_slice(&(-0.3_f32).to_le_bytes());
+        b[node_o + 12..node_o + 16].copy_from_slice(&(0.4_f32).to_le_bytes());
+        b[node_o + 16..node_o + 20].copy_from_slice(&(1.7_f32).to_le_bytes());
+        b[node_o + 20..node_o + 22].copy_from_slice(&0u16.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn test_rotate_lgmd_v4_z180_flips_xy_and_is_involution() {
+        let orig = make_test_single_node_lgmd_v4();
+        let rot = rotate_lgmd_v4_z180(&orig).expect("should rotate valid LGMD v4");
+        let twice = rotate_lgmd_v4_z180(&rot).expect("involution rotate");
+
+        let read_vec3 = |b: &[u8], off: usize| [read_f32_le(b, off), read_f32_le(b, off + 4), read_f32_le(b, off + 8)];
+        let vhot_o = 132 + 93;
+        let pt_o = vhot_o + 16;
+        let lgt_o = pt_o + 12;
+        let norm_o = lgt_o + 8;
+        let node_o = norm_o + 12;
+
+        assert_eq!(read_vec3(&rot, 24), [0.4, 0.5, 1.5]);
+        assert_eq!(read_vec3(&rot, 36), [-0.6, -0.2, -1.2]);
+        assert_eq!(read_vec3(&rot, 48), [-0.1, 0.2, 0.3]);
+        assert_eq!(read_vec3(&rot, vhot_o + 4), [0.35, -0.05, 1.25]);
+        assert_eq!(read_vec3(&rot, pt_o), [-0.25, 0.75, 0.5]);
+        assert_eq!(read_vec3(&rot, norm_o), [0.8, -0.6, 0.0]);
+        assert_eq!(read_vec3(&rot, node_o + 4), [-0.2, 0.3, 0.4]);
+        assert_eq!(read_f32_le(&rot, node_o + 16), 1.7);
+
+        let s10 = |v: u32| -> i32 {
+            let r = (v & 0x3ff) as i32;
+            if r >= 512 { r - 1024 } else { r }
+        };
+        let packed = read_u32_le(&rot, lgt_o + 4);
+        assert_eq!([s10(packed >> 22), s10(packed >> 12), s10(packed >> 2)], [-100, 200, 300]);
+        assert_eq!(packed & 3, 1);
+
+        for off in [24, 36, 48, vhot_o + 4, pt_o, norm_o, node_o + 4] {
+            assert_eq!(read_vec3(&twice, off), read_vec3(&orig, off));
+        }
+        assert_eq!(read_u32_le(&twice, lgt_o + 4), read_u32_le(&orig, lgt_o + 4));
+    }
+
+    #[test]
+    fn test_filter_staged_entries_rotates_hd_sconce_or_keeps_stock() {
+        let tmp = std::env::temp_dir().join(format!("t2_sconce_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("mods")).unwrap();
+
+        let hd_sconce = make_test_single_node_lgmd_v4();
+        let expected_rot = rotate_lgmd_v4_z180(&hd_sconce).unwrap();
+        let stock_sconce = b"STOCK_NEWT01".to_vec();
+
+        {
+            let mut zw = ZipWriter::new(File::create(tmp.join("mods/thiefee.kpf")).unwrap());
+            zw.start_file("obj/NEWT01.bin", SimpleFileOptions::default()).unwrap();
+            zw.write_all(&hd_sconce).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let cats = RemasterCatalogs::load(&tmp);
+        let mut opened = HashMap::new();
+
+        // unshadow_tier2 = true -> rotated HD sconce from mods/thiefee.kpf.
+        let mut entries_hd = BTreeMap::new();
+        stage_memory(&mut entries_hd, "obj/newt01.bin", stock_sconce.clone());
+        let out_hd = filter_and_transform_entries(
+            entries_hd,
+            &BuildOptions {
+                unshadow_tier2: true,
+                ..BuildOptions::default()
+            },
+            &cats,
+            &mut opened,
+            false,
+        )
+        .expect("filter hd");
+        let got_hd = out_hd
+            .get("obj/newt01.bin")
+            .expect("newt01 present")
+            .src
+            .read_bytes(&mut opened)
+            .unwrap();
+        assert_eq!(got_hd, expected_rot);
+
+        // unshadow_tier2 = false -> stock T2 sconce kept.
+        let mut entries_stock = BTreeMap::new();
+        stage_memory(&mut entries_stock, "obj/newt01.bin", stock_sconce.clone());
+        let out_stock = filter_and_transform_entries(
+            entries_stock,
+            &BuildOptions {
+                unshadow_tier2: false,
+                ..BuildOptions::default()
+            },
+            &cats,
+            &mut opened,
+            false,
+        )
+        .expect("filter stock");
+        let got_stock = out_stock
+            .get("obj/newt01.bin")
+            .expect("newt01 present")
+            .src
+            .read_bytes(&mut opened)
+            .unwrap();
+        assert_eq!(got_stock, stock_sconce);
+
+        // Missing mods/thiefee.kpf -> stock T2 sconce kept even when unshadow_tier2 = true.
+        let empty_tmp = tmp.join("empty");
+        fs::create_dir_all(&empty_tmp).unwrap();
+        let empty_cats = RemasterCatalogs::load(&empty_tmp);
+        let mut entries_fallback = BTreeMap::new();
+        stage_memory(&mut entries_fallback, "obj/newt01.bin", stock_sconce.clone());
+        let out_fallback = filter_and_transform_entries(
+            entries_fallback,
+            &BuildOptions {
+                unshadow_tier2: true,
+                ..BuildOptions::default()
+            },
+            &empty_cats,
+            &mut opened,
+            false,
+        )
+        .expect("filter fallback");
+        let got_fallback = out_fallback
+            .get("obj/newt01.bin")
+            .expect("newt01 present")
+            .src
+            .read_bytes(&mut opened)
+            .unwrap();
+        assert_eq!(got_fallback, stock_sconce);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
