@@ -70,6 +70,14 @@ pub static T2WHEEL_MOD_FILES: &[OverlayFile] = &[
         kpf_path: "sq_scripts/t2wheel_tp.nut",
         bytes: include_bytes!("../assets/t2wheel_mod/sq_scripts/t2wheel_tp.nut"),
     },
+    OverlayFile {
+        kpf_path: "mcm.rml",
+        bytes: include_bytes!("../assets/t2wheel_mod/mcm.rml"),
+    },
+    OverlayFile {
+        kpf_path: "mcm.lua",
+        bytes: include_bytes!("../assets/t2wheel_mod/mcm.lua"),
+    },
 ];
 
 #[cfg(test)]
@@ -208,6 +216,53 @@ mod tests {
             assert!(txt.contains(&needle), "Missing {} in t2wheel_tp.nut", needle);
         }
         assert!(txt.contains("key = \"tp_smokebomb\""));
+    }
+
+    #[test]
+    fn test_t2wheel_mod_includes_t2ie_mcm_and_zoom_defaults() {
+        let rml = super::T2WHEEL_MOD_FILES
+            .iter()
+            .find(|f| f.kpf_path == "mcm.rml")
+            .expect("mcm.rml present");
+        let rml_txt = std::str::from_utf8(rml.bytes).expect("valid UTF-8");
+        assert!(rml_txt.contains("src=\"mcm.lua\""));
+
+        let lua = super::T2WHEEL_MOD_FILES
+            .iter()
+            .find(|f| f.kpf_path == "mcm.lua")
+            .expect("mcm.lua present");
+        let lua_txt = std::str::from_utf8(lua.bytes).expect("valid UTF-8");
+        for needle in [
+            "id = \"t2ie\"",
+            "zoominsome",
+            "zoomoutsome",
+            "zoomoutfull",
+            "t2ie_zoom_default_keys",
+        ] {
+            assert!(lua_txt.contains(needle), "Missing {} in mcm.lua", needle);
+        }
+
+        let nut = super::T2WHEEL_MOD_FILES
+            .iter()
+            .find(|f| f.kpf_path == "sq_scripts/t2wheel_tp.nut")
+            .expect("t2wheel_tp.nut present");
+        let nut_txt = std::str::from_utf8(nut.bytes).expect("valid UTF-8");
+        for needle in [
+            "class T2EyeZoomOverlay extends IDarkOverlayHandler",
+            "DarkUI.IsCommandBound",
+            "t2ie_zoom_default_keys",
+            "DarkOverlay.SetKeyboardInputCapture(true)",
+            "Debug.Command(\"zoominsome\")",
+            "Debug.Command(\"zoomoutsome\")",
+        ] {
+            assert!(nut_txt.contains(needle), "Missing {} in t2wheel_tp.nut", needle);
+        }
+
+        let draw_hud_idx = nut_txt.find("function DrawHUD()").expect("DrawHUD present");
+        let capture_idx = nut_txt
+            .find("DarkOverlay.SetKeyboardInputCapture(true)")
+            .expect("SetKeyboardInputCapture present");
+        assert!(capture_idx > draw_hud_idx, "SetKeyboardInputCapture must be inside DrawHUD");
     }
 
     #[test]

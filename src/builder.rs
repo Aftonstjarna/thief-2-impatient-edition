@@ -1230,7 +1230,7 @@ mod tests {
         assert_eq!(m1, m2);
 
         let mut za = ZipArchive::new(File::open(&m1).unwrap()).unwrap();
-        assert_eq!(za.len(), 3);
+        assert_eq!(za.len(), 5);
         for i in 0..za.len() {
             let e = za.by_index(i).unwrap();
             assert_eq!(e.compression(), CompressionMethod::Stored);
@@ -1238,6 +1238,8 @@ mod tests {
         assert!(za.by_name("modinfo.json").is_ok());
         assert!(za.by_name("miss_all.dml").is_ok());
         assert!(za.by_name("sq_scripts/t2wheel_tp.nut").is_ok());
+        assert!(za.by_name("mcm.rml").is_ok());
+        assert!(za.by_name("mcm.lua").is_ok());
 
         let _ = fs::remove_dir_all(&tmp);
     }
