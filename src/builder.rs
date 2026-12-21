@@ -291,6 +291,182 @@ fn parse_cam_mod_paths(t2_dir: &Path) -> Vec<PathBuf> {
     mods
 }
 
+fn parse_darkinst_resname_base(t2_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(cfg_path) = find_ci_path(t2_dir, &["darkinst.cfg"]) {
+        if let Ok(txt) = fs::read_to_string(cfg_path) {
+            for line in txt.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with(';') {
+                    continue;
+                }
+                let mut parts = trimmed.splitn(2, char::is_whitespace);
+                let key = parts.next().unwrap_or("").to_ascii_lowercase();
+                let val = parts.next().unwrap_or("").trim();
+                if key == "resname_base" {
+                    for item in val.split('+') {
+                        let cleaned = item.trim().replace('\\', "/");
+                        let segs: Vec<&str> = cleaned
+                            .split('/')
+                            .filter(|s| !s.is_empty() && *s != ".")
+                            .collect();
+                        if segs.is_empty() {
+                            continue;
+                        }
+                        if let Some(p) = find_ci_path(t2_dir, &segs).filter(|p| p.is_dir()) {
+                            dirs.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // In darkinst.cfg, highest priority is first; reverse so later overwrites earlier.
+    dirs.reverse();
+
+    if dirs.is_empty() {
+        for segs in [&["RES"][..], &["RES", "RESPATCH"][..]] {
+            if let Some(p) = find_ci_path(t2_dir, segs).filter(|p| p.is_dir()) {
+                dirs.push(p);
+            }
+        }
+    }
+
+    let mut deduped = Vec::new();
+    for d in dirs {
+        if !deduped.contains(&d) {
+            deduped.push(d);
+        }
+    }
+    deduped
+}
+
+fn read_f32_le(bytes: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([bytes[off], bytes[off + 1]])
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+/// Moves recessed Y=0 front/back textured quads on stock Thief II `dor18x24.bin` /
+/// `dor18x12.bin` models outward to the existing Y=±half_y corner vertices (`d = -half_y`).
+/// Without this (or T2Fix's RES/RESPATCH override), those faces sit coplanar with the closed
+/// `Blocks Vision` door portal plane and render solid black in Remastered.
+fn patch_recessed_bay_door_bin(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 122 || &bytes[0..4] != b"LGMD" || read_u32_le(bytes, 4) != 4 {
+        return None;
+    }
+    let npg = read_u16_le(bytes, 60) as usize;
+    let pt_o = read_u32_le(bytes, 86) as usize;
+    let lgt_o = read_u32_le(bytes, 90) as usize;
+    let norm_o = read_u32_le(bytes, 94) as usize;
+    let pgon_o = read_u32_le(bytes, 98) as usize;
+    let node_o = read_u32_le(bytes, 102) as usize;
+    if !(pt_o < lgt_o && lgt_o <= norm_o && norm_o <= pgon_o && pgon_o <= node_o && node_o <= bytes.len()) {
+        return None;
+    }
+
+    let vert_count = (lgt_o - pt_o) / 12;
+    let light_count = (norm_o - lgt_o) / 8;
+    let norm_count = (pgon_o - norm_o) / 12;
+    if vert_count == 0 || norm_count == 0 {
+        return None;
+    }
+
+    let mut verts = Vec::with_capacity(vert_count);
+    for i in 0..vert_count {
+        let off = pt_o + i * 12;
+        verts.push((read_f32_le(bytes, off), read_f32_le(bytes, off + 4), read_f32_le(bytes, off + 8)));
+    }
+    let half_y = verts.iter().map(|v| v.1.abs()).fold(0.0_f32, f32::max);
+    if half_y < 0.1 {
+        return None;
+    }
+
+    let mut norms = Vec::with_capacity(norm_count);
+    for i in 0..norm_count {
+        let off = norm_o + i * 12;
+        norms.push((read_f32_le(bytes, off), read_f32_le(bytes, off + 4), read_f32_le(bytes, off + 8)));
+    }
+
+    let mut out = bytes.to_vec();
+    let mut patched_any = false;
+    let mut p = pgon_o;
+    for _ in 0..npg {
+        if p + 12 > node_o {
+            return None;
+        }
+        let ptype = out[p + 4];
+        let nverts = out[p + 5] as usize;
+        let norm_idx = read_u16_le(&out, p + 6) as usize;
+        let d = read_f32_le(&out, p + 8);
+        let is_textured = (ptype & 3) == 3;
+        let step = 12 + nverts * if is_textured { 6 } else { 4 } + 1;
+        if p + step > node_o {
+            return None;
+        }
+
+        if nverts == 4 && is_textured && norm_idx < norms.len() && d.abs() < 0.01 {
+            let (nx, ny, nz) = norms[norm_idx];
+            if nx.abs() < 0.01 && nz.abs() < 0.01 && ny.abs() > 0.99 {
+                let target_y = if ny > 0.0 { half_y } else { -half_y };
+                let mut mapped: Vec<(usize, usize, usize)> = Vec::with_capacity(4);
+                let mut all_valid = true;
+                for k in 0..4 {
+                    let v_idx = read_u16_le(&out, p + 12 + k * 2) as usize;
+                    let l_idx = read_u16_le(&out, p + 12 + 8 + k * 2) as usize;
+                    if v_idx >= verts.len() || verts[v_idx].1.abs() >= 0.01 {
+                        all_valid = false;
+                        break;
+                    }
+                    let (vx, _, vz) = verts[v_idx];
+                    let mut matches = verts.iter().enumerate().filter(|(_, v)| {
+                        (v.0 - vx).abs() < 0.01
+                            && (v.1 - target_y).abs() < 0.01
+                            && (v.2 - vz).abs() < 0.01
+                    });
+                    let Some((new_v, _)) = matches.next() else {
+                        all_valid = false;
+                        break;
+                    };
+                    if matches.next().is_some() {
+                        all_valid = false;
+                        break;
+                    }
+                    mapped.push((v_idx, new_v, l_idx));
+                }
+                if all_valid {
+                    out[p + 8..p + 12].copy_from_slice(&(-half_y).to_le_bytes());
+                    for (k, (old_v, new_v, l_idx)) in mapped.into_iter().enumerate() {
+                        out[p + 12 + k * 2..p + 12 + k * 2 + 2]
+                            .copy_from_slice(&(new_v as u16).to_le_bytes());
+                        if l_idx < light_count {
+                            let lv_off = lgt_o + l_idx * 8 + 2;
+                            if read_u16_le(&out, lv_off) as usize == old_v {
+                                out[lv_off..lv_off + 2]
+                                    .copy_from_slice(&(new_v as u16).to_le_bytes());
+                            }
+                        }
+                    }
+                    patched_any = true;
+                }
+            }
+        }
+        p += step;
+    }
+
+    if patched_any {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn is_authoring_junk(low: &str) -> bool {
     let junk_exts = [
         ".jbf", ".psd", ".exe", ".bat", ".1", ".foparchn", ".rc", ".lst", ".ind", ".map", ".mjo",
@@ -576,7 +752,7 @@ pub(crate) fn stage_t2_shared_base(
     t2_dir: &Path,
     entries: &mut BTreeMap<String, StagedEntry>,
 ) -> Result<(), String> {
-    if let Some(res_dir) = find_ci_path(t2_dir, &["RES"]) {
+    for res_dir in parse_darkinst_resname_base(t2_dir) {
         let mut crfs: Vec<PathBuf> = fs::read_dir(&res_dir)
             .map_err(|e| e.to_string())?
             .flatten()
@@ -752,6 +928,13 @@ pub(crate) fn filter_and_transform_entries(
                 stage_memory(&mut filtered, item.canon_path, patched);
             }
             continue;
+        }
+        if low == "obj/dor18x24.bin" || low == "obj/dor18x12.bin" {
+            let raw = item.src.read_bytes(opened_zips)?;
+            if let Some(patched) = patch_recessed_bay_door_bin(&raw) {
+                stage_memory(&mut filtered, item.canon_path, patched);
+                continue;
+            }
         }
         filtered.insert(low, item);
     }
@@ -1242,5 +1425,120 @@ mod tests {
         assert!(za.by_name("mcm.lua").is_ok());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_darkinst_resname_base_loads_respatch_over_res() {
+        let tmp = std::env::temp_dir().join(format!("t2_respatch_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("RES/RESPATCH")).unwrap();
+        fs::write(
+            tmp.join("DARKINST.CFG"),
+            "install_path .\\\r\nresname_base .\\RES\\RESPATCH+.\\RES\r\n",
+        )
+        .unwrap();
+
+        {
+            let mut zw = ZipWriter::new(File::create(tmp.join("RES/obj.crf")).unwrap());
+            zw.start_file("dor18x24.bin", SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"OLD").unwrap();
+            zw.finish().unwrap();
+        }
+        {
+            let mut zw = ZipWriter::new(File::create(tmp.join("RES/RESPATCH/obj.crf")).unwrap());
+            zw.start_file("dor18x24.bin", SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"NEW").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let mut entries = BTreeMap::new();
+        stage_t2_shared_base(&tmp, &mut entries).expect("stage_t2_shared_base");
+        let mut opened = HashMap::new();
+        let bytes = entries
+            .get("obj/dor18x24.bin")
+            .expect("dor18x24 staged")
+            .src
+            .read_bytes(&mut opened)
+            .expect("read bytes");
+        assert_eq!(bytes, b"NEW");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_patch_recessed_bay_door_bin_moves_coplanar_faces() {
+        // Build minimal synthetic LGMD v4 with 8 outer box corners (Y=±0.5) and 4 inner Y=0 verts.
+        let verts: [[f32; 3]; 12] = [
+            [-12.0, -0.5, -4.0],
+            [-12.0, 0.5, -4.0],
+            [-12.0, -0.5, 14.0],
+            [-12.0, 0.5, 14.0],
+            [12.0, -0.5, -4.0],
+            [12.0, 0.5, -4.0],
+            [12.0, -0.5, 14.0],
+            [12.0, 0.5, 14.0],
+            [-12.0, 0.0, -4.0],
+            [-12.0, 0.0, 14.0],
+            [12.0, 0.0, -4.0],
+            [12.0, 0.0, 14.0],
+        ];
+        let pt_o = 122usize;
+        let lgt_o = pt_o + verts.len() * 12;
+        let norm_o = lgt_o + 8 * 8;
+        let pgon_o = norm_o + 2 * 12;
+        let pgon_sz = 12 + 4 * 6 + 1;
+        let node_o = pgon_o + 2 * pgon_sz;
+        let mut b = vec![0u8; node_o];
+        b[0..4].copy_from_slice(b"LGMD");
+        b[4..8].copy_from_slice(&4u32.to_le_bytes());
+        b[60..62].copy_from_slice(&2u16.to_le_bytes()); // npg
+        b[62..64].copy_from_slice(&(verts.len() as u16).to_le_bytes());
+        b[86..90].copy_from_slice(&(pt_o as u32).to_le_bytes());
+        b[90..94].copy_from_slice(&(lgt_o as u32).to_le_bytes());
+        b[94..98].copy_from_slice(&(norm_o as u32).to_le_bytes());
+        b[98..102].copy_from_slice(&(pgon_o as u32).to_le_bytes());
+        b[102..106].copy_from_slice(&(node_o as u32).to_le_bytes());
+        b[106..110].copy_from_slice(&(node_o as u32).to_le_bytes());
+
+        for (i, v) in verts.iter().enumerate() {
+            for (c, &val) in v.iter().enumerate() {
+                let off = pt_o + i * 12 + c * 4;
+                b[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        // Lights 0..4 reference old Y=0 verts [11, 9, 8, 10]; lights 4..8 reference [10, 8, 9, 11].
+        let lgt_verts = [11u16, 9, 8, 10, 10, 8, 9, 11];
+        for (i, &lv) in lgt_verts.iter().enumerate() {
+            let off = lgt_o + i * 8 + 2;
+            b[off..off + 2].copy_from_slice(&lv.to_le_bytes());
+        }
+        // Normals: +Y and -Y
+        b[norm_o + 4..norm_o + 8].copy_from_slice(&1.0f32.to_le_bytes());
+        b[norm_o + 12 + 4..norm_o + 12 + 8].copy_from_slice(&(-1.0f32).to_le_bytes());
+        // pgon 0 (+Y): vs=(11,9,8,10), ls=(0,1,2,3); pgon 1 (-Y): vs=(10,8,9,11), ls=(4,5,6,7)
+        let write_pgon = |buf: &mut [u8], idx: usize, norm_idx: u16, vs: [u16; 4], ls: [u16; 4]| {
+            let p = pgon_o + idx * pgon_sz;
+            buf[p + 4] = 0x1b;
+            buf[p + 5] = 4;
+            buf[p + 6..p + 8].copy_from_slice(&norm_idx.to_le_bytes());
+            buf[p + 8..p + 12].copy_from_slice(&0.0f32.to_le_bytes());
+            for k in 0..4 {
+                buf[p + 12 + k * 2..p + 12 + k * 2 + 2].copy_from_slice(&vs[k].to_le_bytes());
+                buf[p + 20 + k * 2..p + 20 + k * 2 + 2].copy_from_slice(&ls[k].to_le_bytes());
+            }
+        };
+        write_pgon(&mut b, 0, 0, [11, 9, 8, 10], [0, 1, 2, 3]);
+        write_pgon(&mut b, 1, 1, [10, 8, 9, 11], [4, 5, 6, 7]);
+
+        let patched = patch_recessed_bay_door_bin(&b).expect("should patch recessed bay door");
+        assert!((read_f32_le(&patched, pgon_o + 8) - (-0.5)).abs() < 1e-5);
+        assert!((read_f32_le(&patched, pgon_o + pgon_sz + 8) - (-0.5)).abs() < 1e-5);
+        let p0_vs: Vec<u16> = (0..4).map(|k| read_u16_le(&patched, pgon_o + 12 + k * 2)).collect();
+        let p1_vs: Vec<u16> = (0..4).map(|k| read_u16_le(&patched, pgon_o + pgon_sz + 12 + k * 2)).collect();
+        assert_eq!(p0_vs, vec![7, 3, 1, 5]);
+        assert_eq!(p1_vs, vec![4, 0, 2, 6]);
+        let patched_lgt_vs: Vec<u16> = (0..8).map(|i| read_u16_le(&patched, lgt_o + i * 8 + 2)).collect();
+        assert_eq!(patched_lgt_vs, vec![7, 3, 1, 5, 4, 0, 2, 6]);
+        assert!(patch_recessed_bay_door_bin(&patched).is_none(), "patch must be idempotent");
     }
 }
