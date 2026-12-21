@@ -87,6 +87,11 @@ On Windows, cross-compilation from Linux is also supported via `cargo-xwin` or G
 
 ## Changelog
 
+### v1.0.0-beta.7
+- **Gas lamp flame fix**: Fixed *Thief II* gas lamps rendering as bright white, pink, and red squares under the Remastered visual pack by upgrading `GasFlame` to the Remastered blue flame sprite (`ND-flameprtB`) while preserving doused lamp state across saves.
+- **Expert difficulty health & mission script loading fix**: Fixed *Eavesdropping* and other missions with mission-specific `dbmods` script directives failing to load required script modules (such as `convict`), restoring Expert difficulty max health (10 health shields) and mission completion checks.
+- **Wall sconce switches & HD model orientation fix**: Fixed secret wall sconce levers (`TorchLever`, such as the drain-pipe switch in *Framed*) failing to trigger and rotated Remastered HD wall sconce models (`NEWT01`–`NEWT05`) 180° around Z so wall sconces face outward properly in *Thief II*.
+
 ### v1.0.0-beta.6
 - **Invisibility Potion fix**: Fixed Invisibility Potions failing to hide Garrett from enemies by matching retail *Thief II* `InvisiPotion` and `Invisible` visibility and enemy-disengagement behavior.
 - **Pre-mission shop loadout fix**: Fixed items bought before a mission (such as Slow-fall and Invisibility Potions) disappearing from inventory at mission start.
