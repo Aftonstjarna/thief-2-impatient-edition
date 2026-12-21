@@ -1,8 +1,8 @@
 use crate::builder::{
-    crf_prefix, extract_logo_pcx, filter_and_transform_entries, is_authoring_junk,
-    is_protected_remaster_ui_str, stage_disk, stage_memory, stage_t2_shared_base, stage_t2fix_layers,
-    write_and_verify_kpf, BuildOptions, RemasterCatalogs, SourceEntry, StagedEntry,
-    VerificationReport,
+    crf_prefix, extract_logo_pcx, filter_and_transform_entries, install_t2wheel_dll,
+    is_authoring_junk, is_protected_remaster_ui_str, stage_disk, stage_memory, stage_t2_shared_base,
+    stage_t2fix_layers, write_and_verify_kpf, BuildOptions, RemasterCatalogs, SourceEntry,
+    StagedEntry, VerificationReport,
 };
 use crate::darkdb::{
     collect_mission_scripts, generate_diff_fix_dml, generate_fm_diff_fix_nut,
@@ -1775,6 +1775,13 @@ pub fn build_fm_batch<F: FnMut(f32, &str) + Send>(
 ) -> Result<FmBatchOutcome, String> {
     if cfg.targets.is_empty() {
         return Err("No FM targets specified".into());
+    }
+
+    if cfg.remaster_dir.is_dir() {
+        let (dll_path, wrote) = install_t2wheel_dll(&cfg.remaster_dir)?;
+        if wrote {
+            on_progress(0.0, &format!("Installed {}", dll_path.display()));
+        }
     }
 
     let total = cfg.targets.len();

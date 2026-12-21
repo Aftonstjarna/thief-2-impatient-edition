@@ -3,7 +3,10 @@ use crate::detect::{find_ci_path, T2_MISSION_NUMS};
 use crate::dml::patch_dml_content;
 use crate::ffmpeg::{convert_movies_parallel, extract_mission_thumbs_only, MovieJob};
 use crate::imgconv::{dds_to_png, make_campaign_image_png, resize_png_to_thumb};
-use crate::overlay::{OVERLAY_DMLS, OVERLAY_MATERIALS, OVERLAY_META, OVERLAY_SCRIPTS, STOCK_DARK_GAM_DML};
+use crate::overlay::{
+    OVERLAY_DMLS, OVERLAY_MATERIALS, OVERLAY_META, OVERLAY_SCRIPTS, STOCK_DARK_GAM_DML,
+    T2WHEEL_DLL_BYTES, T2WHEEL_DLL_NAME,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -939,6 +942,18 @@ pub(crate) fn write_and_verify_kpf<F: FnMut(f32, &str)>(
     Ok(report)
 }
 
+pub fn install_t2wheel_dll(remaster_dir: &Path) -> Result<(PathBuf, bool), String> {
+    let dest = remaster_dir.join(T2WHEEL_DLL_NAME);
+    if let Ok(existing) = fs::read(&dest) {
+        if existing == T2WHEEL_DLL_BYTES {
+            return Ok((dest, false));
+        }
+    }
+    fs::write(&dest, T2WHEEL_DLL_BYTES)
+        .map_err(|e| format!("Write {}: {}", dest.display(), e))?;
+    Ok((dest, true))
+}
+
 pub fn build_thief2_kpf<F: FnMut(f32, &str) + Send>(
     cfg: &BuildConfig,
     mut on_progress: F,
@@ -970,6 +985,13 @@ pub fn build_thief2_kpf<F: FnMut(f32, &str) + Send>(
 
     on_progress(0.72, "Generating campaign & mission thumbnails + injecting Remastered scripts...");
     stage_overlay_and_trapflags(logo_pcx_bytes.as_deref(), mission_thumbs, &mut filtered, &mut opened_zips)?;
+
+    if cfg.remaster_dir.is_dir() {
+        let (dll_path, wrote) = install_t2wheel_dll(&cfg.remaster_dir)?;
+        if wrote {
+            on_progress(0.95, &format!("Installed {}", dll_path.display()));
+        }
+    }
 
     write_and_verify_kpf(&cfg.output_kpf, &work_tmp_dir, filtered, opened_zips, &mut on_progress)
 }
@@ -1133,6 +1155,37 @@ mod tests {
         assert!(names.iter().any(|n| n.eq_ignore_ascii_case("obj/txt/towarm")));
         assert!(names.iter().any(|n| n.eq_ignore_ascii_case("sq_scripts/T2_Miss16.nut")));
         assert!(!names.iter().any(|n| n.eq_ignore_ascii_case("gen.osm")));
+        assert!(rem_dll_exists(&out_kpf));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn rem_dll_exists(out_kpf: &Path) -> bool {
+        out_kpf
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|rem| rem.join(T2WHEEL_DLL_NAME).is_file())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn test_install_t2wheel_dll_is_idempotent() {
+        let tmp = std::env::temp_dir().join(format!("t2wheel_install_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let (p1, wrote1) = install_t2wheel_dll(&tmp).expect("first install");
+        assert!(wrote1);
+        assert_eq!(fs::read(&p1).unwrap(), T2WHEEL_DLL_BYTES);
+
+        let (p2, wrote2) = install_t2wheel_dll(&tmp).expect("second install");
+        assert!(!wrote2);
+        assert_eq!(p1, p2);
+
+        fs::write(&p1, b"stale").unwrap();
+        let (_, wrote3) = install_t2wheel_dll(&tmp).expect("overwrite stale");
+        assert!(wrote3);
+        assert_eq!(fs::read(&p1).unwrap(), T2WHEEL_DLL_BYTES);
 
         let _ = fs::remove_dir_all(&tmp);
     }

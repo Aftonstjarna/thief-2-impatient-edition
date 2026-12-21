@@ -53,6 +53,9 @@ pub static OVERLAY_META: &[OverlayFile] = &[
 
 pub static STOCK_DARK_GAM_DML: &[u8] = include_bytes!("../assets/meta/stock_dark.gam.dml");
 
+pub static T2WHEEL_DLL_NAME: &str = "t2wheel-windows-x86_64.dll";
+pub static T2WHEEL_DLL_BYTES: &[u8] = include_bytes!("../assets/native/t2wheel-windows-x86_64.dll");
+
 #[cfg(test)]
 mod tests {
     use super::OVERLAY_SCRIPTS;
@@ -144,6 +147,19 @@ mod tests {
             );
         }
         assert!(txt.contains("mission_map 1 2 4 5 6 7 9 8 10 11 14 15 12 13 16"));
+    }
+
+    #[test]
+    fn test_t2wheel_dll_is_valid_pe_with_osm_exports() {
+        let b = super::T2WHEEL_DLL_BYTES;
+        assert!(b.len() > 0x100);
+        assert_eq!(&b[0..2], b"MZ");
+        let lfanew = u32::from_le_bytes([b[0x3c], b[0x3d], b[0x3e], b[0x3f]]) as usize;
+        assert_eq!(&b[lfanew..lfanew + 4], b"PE\0\0");
+        let machine = u16::from_le_bytes([b[lfanew + 4], b[lfanew + 5]]);
+        assert_eq!(machine, 0x8664);
+        assert!(b.windows(b"ScriptModuleInit".len()).any(|w| w == b"ScriptModuleInit"));
+        assert!(b.windows(b"ScriptModuleTerm".len()).any(|w| w == b"ScriptModuleTerm"));
     }
 
     #[test]

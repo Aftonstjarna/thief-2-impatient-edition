@@ -3,3 +3,4 @@
 *.exe
 *.kpf
 *.kpf.tmp
+native/t2wheel/build/

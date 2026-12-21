@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 /// Normalizes source DML1 files for Thief: The Dark Project Remastered:
 /// 1. Converts line-leading `+Receptron` / `+StimSource` -> `++Receptron` / `++StimSource`.
-/// 2. On `dark.gam.dml`: ensures `#script "squirrel"` is present and removes any `ZombieTypes` `T2FZombieRegen` override so native `ZombieRegen` runs.
+/// 2. On `dark.gam.dml`: ensures `#script "squirrel"` and `#script "t2wheel"` are present and removes any `ZombieTypes` `T2FZombieRegen` override so native `ZombieRegen` runs.
 /// 3. On `30_candles_dark.gam.dml`: ensures `#script "nvscript"` is present after `FINGERPRINT { ... }`.
 pub fn ensure_script_directives_lines(lines: &mut Vec<String>, modules: &[String]) {
     let mut insert_pos = lines
@@ -50,6 +50,24 @@ pub fn ensure_script_directives(raw: &[u8], modules: &[String]) -> Vec<u8> {
 
 pub fn ensure_squirrel_directive_lines(lines: &mut Vec<String>) {
     ensure_script_directives_lines(lines, &["squirrel".to_string()]);
+}
+
+pub fn ensure_t2wheel_directive_lines(lines: &mut Vec<String>) {
+    let directive = "#script \"t2wheel\"";
+    if lines
+        .iter()
+        .any(|l| l.trim().eq_ignore_ascii_case(directive))
+    {
+        return;
+    }
+    if let Some(sq_pos) = lines
+        .iter()
+        .position(|l| l.trim().eq_ignore_ascii_case("#script \"squirrel\""))
+    {
+        lines.insert(sq_pos + 1, directive.to_string());
+    } else {
+        ensure_script_directives_lines(lines, &["t2wheel".to_string()]);
+    }
 }
 
 #[allow(dead_code)]
@@ -125,6 +143,7 @@ pub fn patch_dml_content(rel_path_lower: &str, raw: &[u8]) -> Vec<u8> {
     // 2. Patch dark.gam.dml
     if rel_path_lower == "dark.gam.dml" {
         ensure_squirrel_directive_lines(&mut lines);
+        ensure_t2wheel_directive_lines(&mut lines);
 
         // Remove any T2FZombieRegen override block on ZombieTypes so native ZombieRegen works
         let joined = lines.join(eol);
@@ -263,6 +282,10 @@ mod tests {
         let src = b"DML1\r\nObjProp \"ZombieTypes\" \"Scripts\"\r\n{\r\n\t\"Script 0\" \"T2FZombieRegen\"\r\n}\r\n\t+Receptron -10 \"FireStim\"\r\n{\r\n}\r\n++Receptron -20 \"WaterStim\"\r\n";
         let res = String::from_utf8(patch_dml_content("dark.gam.dml", src)).unwrap();
         assert!(res.contains("#script \"squirrel\""));
+        assert!(res.contains("#script \"t2wheel\""));
+        let res_twice = String::from_utf8(patch_dml_content("dark.gam.dml", res.as_bytes())).unwrap();
+        assert_eq!(res_twice.matches("#script \"squirrel\"").count(), 1);
+        assert_eq!(res_twice.matches("#script \"t2wheel\"").count(), 1);
         assert!(!res.contains("T2FZombieRegen"));
         assert!(res.contains("\t++Receptron -10 \"FireStim\""));
         assert!(res.contains("++Receptron -20 \"WaterStim\""));
