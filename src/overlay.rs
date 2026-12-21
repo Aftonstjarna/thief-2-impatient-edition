@@ -188,6 +188,7 @@ mod tests {
         assert!(b.windows(b"DisruptingBomb".len()).any(|w| w == b"DisruptingBomb"));
         assert!(b.windows(b"TrackingPotion".len()).any(|w| w == b"TrackingPotion"));
         assert!(b.windows(b"StrengthPotion".len()).any(|w| w == b"StrengthPotion"));
+        assert!(b.windows(b"[T2Wheel] Hooked ActionWheel vtable".len()).any(|w| w == b"[T2Wheel] Hooked ActionWheel vtable"));
     }
 
     #[test]

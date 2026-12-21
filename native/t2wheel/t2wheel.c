@@ -110,16 +110,30 @@ typedef void (*RefDtorFn)(void* obj, int32_t flags);
 typedef int32_t (*ComQueryInterfaceFn)(void* self, const void* riid, void** ppv);
 typedef uint32_t (*ComReleaseFn)(void* self);
 typedef int32_t (*GetObjectNamedFn)(void* self, const char* name);
+typedef int32_t (*GetItemCountFn)(uint8_t* aw, uint32_t wheel_idx, uint32_t slot_idx);
+typedef void (*RenderSlot3DFn)(uint8_t* aw, uint32_t slot_idx, uint8_t is_selected, KexStr* arch_name, float x, float y, float alpha);
+typedef void* (*GetStackPropFn)(void* contain_sys);
+typedef int32_t (*IntPropGetFn)(void* prop, int32_t obj_id, int32_t* out_val);
+typedef void (*SetupInvModelFn)(int32_t obj_id);
+typedef void (*RenderInvModelFn)(int32_t obj_id, uint32_t slot_idx, uint8_t is_selected, float x, float y);
+typedef void (*KexFreeFn)(void* ptr);
 
 /* ActionWheel & IObjectSystem offsets verified in Thief1Remastered.exe */
 enum {
-    AW_OFF_WHEELS_DATA  = 0xb0,
-    AW_OFF_WHEELS_COUNT = 0xbc,
-    AW_OFF_HOVERED0     = 0x240,
-    AW_OFF_HOVERED1     = 0x244,
-    OBJ_SYS_SLOT_NAMED  = 12, /* +0x60: IObjectSystem::GetObjectNamed */
-    MAX_WHEEL_ENTRIES   = 32,
-    MAX_BASE_ENTRIES    = 24
+    AW_OFF_WHEELS_DATA      = 0xb0,
+    AW_OFF_WHEELS_COUNT     = 0xbc,
+    AW_OFF_ACTIVE_WHEEL     = 0x238,
+    AW_OFF_HOVERED0         = 0x240,
+    AW_OFF_HOVERED1         = 0x244,
+    AW_VTBL_COUNT           = 16,
+    AW_VTBL_GET_COUNT       = 9,  /* +0x48: DarkActionWheel::GetItemCount */
+    AW_VTBL_RENDER_3D       = 13, /* +0x68: DarkActionWheel::RenderSlot3DModel */
+    OBJ_SYS_SLOT_NAMED      = 12, /* +0x60: IObjectSystem::GetObjectNamed */
+    CONTAIN_SLOT_STACK_PROP = 23, /* +0xb8: IContainSys::StackCountProp */
+    INT_PROP_SLOT_GET       = 20, /* +0xa0: IIntProperty::Get */
+    WHEEL_ITEMS             = 2,
+    MAX_WHEEL_ENTRIES       = 32,
+    MAX_BASE_ENTRIES        = 24
 };
 
 /* ============================================================================
@@ -247,6 +261,9 @@ _Static_assert(CANDIDATE_COUNT <= 31, "g_candidates must fit in uint32_t bitmask
  * Module state
  * ============================================================================ */
 
+/* MSVC x64 freestanding sentinel emitted when floating-point parameters are used. */
+int _fltused = 1;
+
 static MPrintfFn          g_mprintf          = 0;
 static IScriptMan*        g_script_man       = 0;
 static char               g_module_name[256] = "t2wheel";
@@ -257,6 +274,17 @@ static InitWheelFn         g_init_wheel_fn     = 0;
 static uint8_t**           g_action_wheel_ptr  = 0;
 static void**              g_app_agg_ptr       = 0;
 static const void*         g_iid_obj_sys       = 0;
+
+static void**              g_contain_sys_ptr     = 0;
+static SetupInvModelFn     g_setup_inv_model_fn  = 0;
+static RenderInvModelFn    g_render_inv_model_fn = 0;
+static KexFreeFn           g_kex_free_fn         = 0;
+
+static uint8_t*            g_aw_hooked_obj       = 0;
+static void**              g_aw_orig_vtbl        = 0;
+static void*               g_aw_vtbl_copy[AW_VTBL_COUNT];
+static GetItemCountFn      g_orig_get_count      = 0;
+static RenderSlot3DFn      g_orig_render_slot_3d = 0;
 
 static KexWheelEntry      g_t2_weapons[MAX_WHEEL_ENTRIES];
 static KexWheelEntry      g_t2_tools[MAX_WHEEL_ENTRIES];
@@ -587,6 +615,60 @@ static int resolve_engine_symbols(IScriptMan* sm) {
     g_app_agg_ptr       = (void**)resolve_rip_rel(m3 + 9, 4);
     g_iid_obj_sys       = (const void*)resolve_rip_rel(m3 + 32, 4);
 
+    /* Sig 4 (non-fatal): g_contain_sys_ptr inside DarkActionWheel::GetItemCount (0x140480757) */
+    static const uint8_t sig4[69] = {
+        0x48, 0x8d, 0x55, 0x28, 0x48, 0x8b, 0xc8, 0xe8, 0x00, 0x00, 0x00, 0x00,
+        0x84, 0xc0, 0x74, 0x35, 0x48, 0x8b, 0x0d, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0x8b, 0x01, 0xff, 0x90, 0xb8, 0x00, 0x00, 0x00,
+        0x48, 0x8b, 0xd8, 0x48, 0x89, 0x45, 0x38, 0x48, 0x8b, 0x00,
+        0x4c, 0x8d, 0x45, 0x30, 0x8b, 0x55, 0x28, 0x48, 0x8b, 0xcb,
+        0xff, 0x90, 0xa0, 0x00, 0x00, 0x00, 0x90,
+        0x48, 0x8b, 0x03, 0x48, 0x8b, 0xcb, 0xff, 0x50, 0x10, 0x90
+    };
+    static const uint8_t mask4[69] = {
+        1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0,
+        1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0,
+        1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+    };
+    const uint8_t* m4 = aob_find_unique(text_start, text_size, sig4, mask4, sizeof(sig4));
+    if (m4) {
+        g_contain_sys_ptr = (void**)resolve_rip_rel(m4 + 19, 4);
+    }
+
+    /* Sig 5 (non-fatal): SetupInvModel + RenderInvModel + kexFree inside RenderSlot3DModel (0x140480d99) */
+    static const uint8_t sig5[77] = {
+        0x41, 0x8b, 0xcf, 0xe8, 0x00, 0x00, 0x00, 0x00,
+        0xf3, 0x0f, 0x10, 0x84, 0x24, 0x98, 0x00, 0x00, 0x00,
+        0xf3, 0x0f, 0x11, 0x44, 0x24, 0x20,
+        0xf3, 0x0f, 0x10, 0x9c, 0x24, 0x90, 0x00, 0x00, 0x00,
+        0x45, 0x0f, 0xb6, 0xc4, 0x41, 0x8b, 0xd5, 0x41, 0x8b, 0xcf,
+        0xe8, 0x00, 0x00, 0x00, 0x00, 0x90,
+        0x49, 0x8b, 0x06, 0x49, 0x8b, 0xce, 0xff, 0x50, 0x10, 0x90,
+        0x48, 0x8b, 0x4b, 0x10, 0x48, 0x85, 0xc9, 0x74, 0x0a,
+        0x48, 0x3b, 0xcb, 0x74, 0x05, 0xe8, 0x00, 0x00, 0x00, 0x00
+    };
+    static const uint8_t mask5[77] = {
+        1, 1, 1, 1, 0, 0, 0, 0,
+        1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 0, 0, 0, 0, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 0, 0, 0, 0
+    };
+    const uint8_t* m5 = aob_find_unique(text_start, text_size, sig5, mask5, sizeof(sig5));
+    if (m5) {
+        g_setup_inv_model_fn  = (SetupInvModelFn)resolve_rip_rel(m5 + 4, 4);
+        g_render_inv_model_fn = (RenderInvModelFn)resolve_rip_rel(m5 + 43, 4);
+        g_kex_free_fn         = (KexFreeFn)resolve_rip_rel(m5 + 73, 4);
+    }
+
     return (
         g_weapon_wheel_defs &&
         g_tool_wheel_defs &&
@@ -774,6 +856,144 @@ static void restore_t1_wheels(void) {
     g_applied_mask = 0;
 }
 
+static const KexWheelRenderSlot* find_wheel_slot(uint8_t* aw, uint32_t wheel_idx, uint32_t slot_idx) {
+    if (!aw) {
+        return 0;
+    }
+    uint32_t wheels_count = *(const uint32_t*)(aw + AW_OFF_WHEELS_COUNT);
+    KexWheel* wheels_data = *(KexWheel* const*)(aw + AW_OFF_WHEELS_DATA);
+    if (!wheels_data || wheel_idx >= wheels_count) {
+        return 0;
+    }
+    const KexWheel* wheel = &wheels_data[wheel_idx];
+    if (!wheel->slots.data || wheel->slots.count == 0) {
+        return 0;
+    }
+    if (slot_idx < wheel->slots.count && wheel->slots.data[slot_idx].index == slot_idx) {
+        return &wheel->slots.data[slot_idx];
+    }
+    for (uint32_t i = 0; i < wheel->slots.count; ++i) {
+        if (wheel->slots.data[i].index == slot_idx) {
+            return &wheel->slots.data[i];
+        }
+    }
+    return 0;
+}
+
+static void destroy_kex_str(KexStr* s) {
+    if (!s) {
+        return;
+    }
+    if (s->data && s->data != s->inline_buf && g_kex_free_fn) {
+        g_kex_free_fn((void*)s->data);
+    }
+    zero_bytes(s->inline_buf, sizeof(s->inline_buf));
+    s->data       = s->inline_buf;
+    s->len        = 0;
+    s->alloc_size = 16;
+}
+
+static int32_t hook_get_item_count(uint8_t* aw, uint32_t wheel_idx, uint32_t slot_idx) {
+    if (wheel_idx == WHEEL_ITEMS && g_contain_sys_ptr && *g_contain_sys_ptr) {
+        const KexWheelRenderSlot* slot = find_wheel_slot(aw, WHEEL_ITEMS, slot_idx);
+        if (slot && slot->objId > 0) {
+            void* contain_sys = *g_contain_sys_ptr;
+            void** cs_vtbl = *(void***)contain_sys;
+            if (cs_vtbl && cs_vtbl[CONTAIN_SLOT_STACK_PROP]) {
+                GetStackPropFn get_prop = (GetStackPropFn)cs_vtbl[CONTAIN_SLOT_STACK_PROP];
+                void* prop = get_prop(contain_sys);
+                if (prop) {
+                    int32_t count = 0;
+                    void** p_vtbl = *(void***)prop;
+                    if (p_vtbl && p_vtbl[INT_PROP_SLOT_GET]) {
+                        IntPropGetFn prop_get = (IntPropGetFn)p_vtbl[INT_PROP_SLOT_GET];
+                        prop_get(prop, slot->objId, &count);
+                    }
+                    release_com_object(prop);
+                    return count;
+                }
+            }
+        }
+    }
+    return g_orig_get_count ? g_orig_get_count(aw, wheel_idx, slot_idx) : 0;
+}
+
+static void hook_render_slot_3d(
+    uint8_t* aw,
+    uint32_t slot_idx,
+    uint8_t is_selected,
+    KexStr* arch_name,
+    float x,
+    float y,
+    float alpha
+) {
+    if (aw
+        && *(const uint32_t*)(aw + AW_OFF_ACTIVE_WHEEL) == WHEEL_ITEMS
+        && g_setup_inv_model_fn
+        && g_render_inv_model_fn) {
+        const KexWheelRenderSlot* slot = find_wheel_slot(aw, WHEEL_ITEMS, slot_idx);
+        if (slot && slot->objId > 0) {
+            g_setup_inv_model_fn(slot->objId);
+            g_render_inv_model_fn(slot->objId, slot_idx, is_selected, x, y);
+            destroy_kex_str(arch_name);
+            return;
+        }
+    }
+    if (g_orig_render_slot_3d) {
+        g_orig_render_slot_3d(aw, slot_idx, is_selected, arch_name, x, y, alpha);
+    } else {
+        destroy_kex_str(arch_name);
+    }
+}
+
+static void install_aw_vtable_hook(uint8_t* aw) {
+    if (!aw) {
+        return;
+    }
+    if (!g_contain_sys_ptr && !(g_setup_inv_model_fn && g_render_inv_model_fn && g_kex_free_fn)) {
+        return;
+    }
+    void** cur_vtbl = *(void***)aw;
+    if (!cur_vtbl) {
+        return;
+    }
+    if (aw == g_aw_hooked_obj && cur_vtbl == g_aw_vtbl_copy) {
+        return;
+    }
+
+    g_aw_orig_vtbl = cur_vtbl;
+    for (int i = 0; i < AW_VTBL_COUNT; ++i) {
+        g_aw_vtbl_copy[i] = cur_vtbl[i];
+    }
+
+    if (g_contain_sys_ptr) {
+        g_orig_get_count = (GetItemCountFn)cur_vtbl[AW_VTBL_GET_COUNT];
+        g_aw_vtbl_copy[AW_VTBL_GET_COUNT] = (void*)(uintptr_t)hook_get_item_count;
+    }
+    if (g_setup_inv_model_fn && g_render_inv_model_fn && g_kex_free_fn) {
+        g_orig_render_slot_3d = (RenderSlot3DFn)cur_vtbl[AW_VTBL_RENDER_3D];
+        g_aw_vtbl_copy[AW_VTBL_RENDER_3D] = (void*)(uintptr_t)hook_render_slot_3d;
+    }
+
+    *(void***)aw = g_aw_vtbl_copy;
+    g_aw_hooked_obj = aw;
+    if (g_mprintf) {
+        g_mprintf("[T2Wheel] Hooked ActionWheel vtable for Wheel 2 instance counts & icons.\n");
+    }
+}
+
+static void uninstall_aw_vtable_hook(void) {
+    if (g_aw_hooked_obj && g_aw_orig_vtbl) {
+        if (*(void***)g_aw_hooked_obj == g_aw_vtbl_copy) {
+            *(void***)g_aw_hooked_obj = g_aw_orig_vtbl;
+        }
+    }
+    g_aw_hooked_obj       = 0;
+    g_aw_orig_vtbl        = 0;
+    g_orig_get_count      = 0;
+    g_orig_render_slot_3d = 0;
+}
+
 static void sync_wheels_for_gamesys(void) {
     if (!g_weapon_wheel_defs || !g_tool_wheel_defs || !g_action_wheel_ptr) {
         return;
@@ -785,6 +1005,8 @@ static void sync_wheels_for_gamesys(void) {
         }
         return;
     }
+
+    install_aw_vtable_hook(aw);
 
     void* obj_sys = acquire_object_system();
     if (!obj_sys) {
@@ -1033,6 +1255,7 @@ int DllMain(void* hinst, uint32_t reason, void* reserved) {
     (void)hinst;
     /* DLL_PROCESS_DETACH == 0; reserved == NULL means dynamic FreeLibrary */
     if (reason == 0u && reserved == 0) {
+        uninstall_aw_vtable_hook();
         restore_t1_wheels();
     }
     return 1;
@@ -1071,6 +1294,7 @@ __declspec(dllexport) int ScriptModuleInit(
 }
 
 __declspec(dllexport) int ScriptModuleTerm(void) {
+    uninstall_aw_vtable_hook();
     restore_t1_wheels();
     g_script_man = 0;
     g_mprintf    = 0;
