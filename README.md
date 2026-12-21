@@ -13,18 +13,18 @@ No retail *Thief II* assets are bundled in this repository.
 - **Cross-Platform GUI & CLI (Windows + Linux)**:
   - Launch with no arguments for a native GUI with folder pickers, install auto-detection (Steam & GOG), progress bar, and live log.
   - Pass `--cli` / flags for headless/scripted builds or `.kpf` verification (`--verify-only`).
-- **Supports Stock & T2Fix Installs**: Automatically imports `RES/*.crf`, `miss*.mis`, `dark.gam`, `motiondb.bin`, `MOVIES/*.avi`, plus optional `cam_mod.ini` / `PATCH/` / `MODS/` / `dbmods/` layers.
+- **Supports Stock & T2Fix Installs**: Automatically imports `RES/*.crf`, `miss*.mis`, `dark.gam`, `motiondb.bin`, `MOVIES/*.avi`, `DARKINST.CFG` `resname_base` layers (such as `RESPATCH`), plus optional `cam_mod.ini` / `PATCH/` / `MODS/` / `dbmods/` layers.
 - **Thief II Fan Mission (FM) Conversion & Preflight Scanner (Beta)**:
   - Convert a single Thief II FM (`.zip` or extracted folder) or batch-convert an entire folder of FMs into standalone `.kpf` archives in GUI or CLI mode, optionally alongside the Thief II campaign build.
   - Run `--fm-scan` to inspect mission scripts, custom `.gam` files, `.dds`/`.avi` assets, and known third-party script dependencies before converting.
   - Automatically downloads and caches `tnhScript 3` (GPLv3, `whoopdedo/tnhscript`) on demand when an FM needs supported `tnhScript` scripts, and supports external Squirrel or 64-bit `*-windows-x86_64.dll` script packs (`--script-pack`, `--install-script-dlls`).
   - Handles FM language-subdirectory audio/string unshadowing and strips overridden vanilla Thief II dialogue and campaign movie subtitles so custom FM audio and subtitles play cleanly.
 - **Full Remastered Compatibility**:
-  - **Remastered Action Wheel Support (*Thief II* & *The Black Parade*)**: Installs a freestanding 64-bit script module (`t2wheel-windows-x86_64.dll`) and companion global mod (`mods/t2wheel.kpf`) that dynamically add *Thief II* weapons/tools and *The Black Parade* tools to Nightdive's native 3D action wheels (keyboard/mouse and gamepad) whenever those items exist in the active mission, while leaving vanilla *Thief I* wheels untouched. Also registers items automatically with `Weapon Wheel+` (`tfwheel.kpf`) when enabled.
+  - **Remastered Action Wheel & MCM Support (*Thief II* & *The Black Parade*)**: Installs a freestanding 64-bit script module (`t2wheel-windows-x86_64.dll`) and companion global mod (`mods/t2wheel.kpf`) that dynamically add *Thief II* weapons/tools and *The Black Parade* tools to Nightdive's native 3D action wheels (keyboard/mouse and gamepad) whenever those items exist in the active mission, while leaving vanilla *Thief I* wheels untouched. Also registers items automatically with `Weapon Wheel+` (`tfwheel.kpf`) when enabled, and includes an optional **Thief II: Impatient Edition** Mod Configuration Menu page (when `thief-mcm` is installed) for binding Mechanical Eye zoom controls (keyboard/mouse and gamepad).
   - Embeds ported 64-bit Squirrel scripts (`sq_scripts/T2_*.nut`) covering Missions 1–16 + `dark.gam` + T2Fix scripts.
   - Embeds deferred `DiffDestroy`/`DiffPermit` fixes (`90_fix_diffdestr.dml`), T1 achievement isolation (`95_undo_t1_ach.dml`), and mission DML/material fixes (*Eavesdropping* listening rooms, *Trail of Blood* blue water opacity/materials, and *Life of the Party* sky/fog).
   - Upgrades `+Receptron` → `++Receptron` in `.dml` patches to prevent engine `ILinkQuery` leaks across mission restarts.
-  - Converts `.dds` textures (including uncompressed 24/32-bit RGB/BGRA and partial-block DXT1/3/5) → lossless RGBA `.png`.
+  - Converts `.dds` textures (including uncompressed 24/32-bit RGB/BGRA and partial-block DXT1/3/5) → lossless RGBA `.png`, and composites *Thief II* automap room highlights cleanly onto their map page backgrounds to prevent rendering corruption.
   - Converts `.avi` briefings/cutscenes → VP9/Opus `.webm` via `ffmpeg` (with built-in static `ffmpeg` downloader).
   - Unshadows Nightdive Remaster TrueType fonts, UI strings, book layouts, and HD 3D models (Tiers 1–2) and strips dead 32-bit `.osm`s / authoring junk / exact duplicates (Tier 3).
 
@@ -86,6 +86,13 @@ On Windows, cross-compilation from Linux is also supported via `cargo-xwin` or G
 ---
 
 ## Changelog
+
+### v1.0.0-beta.6
+- **Invisibility Potion fix**: Fixed Invisibility Potions failing to hide Garrett from enemies by matching retail *Thief II* `InvisiPotion` and `Invisible` visibility and enemy-disengagement behavior.
+- **Pre-mission shop loadout fix**: Fixed items bought before a mission (such as Slow-fall and Invisibility Potions) disappearing from inventory at mission start.
+- **Automap room highlight fix**: Fixed corrupted yellow streaks on *Thief II* automap room highlights by compositing room highlights cleanly onto their map page backgrounds during conversion.
+- **Warehouse bay doors & `RESPATCH` support**: Added `DARKINST.CFG` `resname_base` (e.g., `RESPATCH`) loading during conversion and fixed black/recessed warehouse bay doors in *Shipping ... and Receiving*.
+- **Mechanical Eye zoom keybinds in MCM**: Added a **Thief II: Impatient Edition** page to the in-game Mod Configuration Menu (`t2wheel.kpf`, when `thief-mcm` is installed) for binding Mechanical Eye Zoom In, Zoom Out, and Zoom Reset on keyboard/mouse and gamepad.
 
 ### v1.0.0-beta.5
 - **Remastered Action Wheel support for *Thief II* and *The Black Parade***:
