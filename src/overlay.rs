@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn test_t2wheel_mod_includes_t2ie_mcm_and_zoom_defaults() {
+    fn test_t2wheel_mod_includes_t2ie_mcm() {
         let rml = super::T2WHEEL_MOD_FILES
             .iter()
             .find(|f| f.kpf_path == "mcm.rml")
@@ -237,32 +237,27 @@ mod tests {
             "zoominsome",
             "zoomoutsome",
             "zoomoutfull",
-            "t2ie_zoom_default_keys",
         ] {
             assert!(lua_txt.contains(needle), "Missing {} in mcm.lua", needle);
         }
+        assert!(
+            !lua_txt.contains("t2ie_zoom_default_keys"),
+            "mcm.lua should not include t2ie_zoom_default_keys"
+        );
 
         let nut = super::T2WHEEL_MOD_FILES
             .iter()
             .find(|f| f.kpf_path == "sq_scripts/t2wheel_tp.nut")
             .expect("t2wheel_tp.nut present");
         let nut_txt = std::str::from_utf8(nut.bytes).expect("valid UTF-8");
-        for needle in [
-            "class T2EyeZoomOverlay extends IDarkOverlayHandler",
-            "DarkUI.IsCommandBound",
-            "t2ie_zoom_default_keys",
-            "DarkOverlay.SetKeyboardInputCapture(true)",
-            "Debug.Command(\"zoominsome\")",
-            "Debug.Command(\"zoomoutsome\")",
-        ] {
-            assert!(nut_txt.contains(needle), "Missing {} in t2wheel_tp.nut", needle);
-        }
-
-        let draw_hud_idx = nut_txt.find("function DrawHUD()").expect("DrawHUD present");
-        let capture_idx = nut_txt
-            .find("DarkOverlay.SetKeyboardInputCapture(true)")
-            .expect("SetKeyboardInputCapture present");
-        assert!(capture_idx > draw_hud_idx, "SetKeyboardInputCapture must be inside DrawHUD");
+        assert!(
+            !nut_txt.contains("T2EyeZoomOverlay"),
+            "t2wheel_tp.nut should not define T2EyeZoomOverlay"
+        );
+        assert!(
+            !nut_txt.contains("SetKeyboardInputCapture"),
+            "t2wheel_tp.nut should not capture keyboard input"
+        );
     }
 
     #[test]
