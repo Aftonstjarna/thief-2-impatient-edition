@@ -4,6 +4,8 @@ A standalone, pure-Rust GUI + CLI installer that builds a fully patched, self-co
 
 No retail *Thief II* assets are bundled in this repository.
 
+> **AI Notice:** This project, its compatibility scripts, and its documentation were created with AI assistance; the maintainer reviews and playtests all output.
+
 ---
 
 ## Features
@@ -18,6 +20,7 @@ No retail *Thief II* assets are bundled in this repository.
   - Automatically downloads and caches `tnhScript 3` (GPLv3, `whoopdedo/tnhscript`) on demand when an FM needs supported `tnhScript` scripts, and supports external Squirrel or 64-bit `*-windows-x86_64.dll` script packs (`--script-pack`, `--install-script-dlls`).
   - Handles FM language-subdirectory audio/string unshadowing and strips overridden vanilla Thief II dialogue and campaign movie subtitles so custom FM audio and subtitles play cleanly.
 - **Full Remastered Compatibility**:
+  - **Remastered Action Wheel Support (*Thief II* & *The Black Parade*)**: Installs a freestanding 64-bit script module (`t2wheel-windows-x86_64.dll`) and companion global mod (`mods/t2wheel.kpf`) that dynamically add *Thief II* weapons/tools and *The Black Parade* tools to Nightdive's native 3D action wheels (keyboard/mouse and gamepad) whenever those items exist in the active mission, while leaving vanilla *Thief I* wheels untouched. Also registers items automatically with `Weapon Wheel+` (`tfwheel.kpf`) when enabled.
   - Embeds ported 64-bit Squirrel scripts (`sq_scripts/T2_*.nut`) covering Missions 1–16 + `dark.gam` + T2Fix scripts.
   - Embeds deferred `DiffDestroy`/`DiffPermit` fixes (`90_fix_diffdestr.dml`), T1 achievement isolation (`95_undo_t1_ach.dml`), and mission DML/material fixes (*Eavesdropping* listening rooms, *Trail of Blood* blue water opacity/materials, and *Life of the Party* sky/fog).
   - Upgrades `+Receptron` → `++Receptron` in `.dml` patches to prevent engine `ILinkQuery` leaks across mission restarts.
@@ -37,6 +40,9 @@ Run the binary with no arguments:
 (Or double-click `t2-re-impatient-installer.exe` on Windows.)
 
 You can select **Install Thief II campaign**, **Convert Thief II fan mission(s)** (single `.zip`, extracted FM folder, or a batch folder of FMs), or both in one run.
+
+- **Linux / Steam Deck**: Download `t2-re-impatient-installer-linux-x86_64`, mark it executable (`chmod +x`), and run it directly. No Wine or Proton `WINEDLLOVERRIDES` are required for the installer or `t2wheel-windows-x86_64.dll`.
+- **Action Wheels in *The Black Parade* and other FMs**: Running the installer also places `t2wheel-windows-x86_64.dll` and `mods/t2wheel.kpf` into your Remastered folder (or extract `t2wheel-<version>.zip` from the Releases page directly into the game folder). Open **Extras → Mods** and enable **Thief II & Black Parade Action Wheels** (`t2wheel.kpf`) to activate wheel support across *The Black Parade* and other fan missions.
 
 ### CLI Mode
 ```bash
@@ -81,6 +87,17 @@ On Windows, cross-compilation from Linux is also supported via `cargo-xwin` or G
 
 ## Changelog
 
+### v1.0.0-beta.5
+- **Remastered Action Wheel support for *Thief II* and *The Black Parade***:
+  - Installs a native 64-bit script module (`t2wheel-windows-x86_64.dll`) and companion global mod (`mods/t2wheel.kpf`) that dynamically add *Thief II* weapons/tools (`Vine Arrow`, `Flare`, `Flash Mine`, `Invisibility Potion`, `Slow-fall Potion`, `Scouting Orb`, `Frogbeast Egg`, `Explosive Charge`, `Healing Fruit`) and *The Black Parade* tools (`Smoke Bomb`, `Disruption Bomb`, `Spirit Potion`, `Strength Potion`) to Nightdive's native 3D action wheels (keyboard/mouse and gamepad) whenever those items exist in the active mission, leaving vanilla *Thief I* wheels untouched.
+  - Registers *Thief II* and *The Black Parade* items into `Weapon Wheel+` (`tfwheel.kpf`) automatically when enabled, and works on both Windows and Linux/Steam Proton with no `WINEDLLOVERRIDES` required.
+- **Mission 1 (*Running Interference*) fixes**:
+  - Fixed the bird call whistle failing to play its sound and Basso's intro sequence getting stuck when converting T2Fix installs.
+  - Fixed electric light switches (`DoubleButton`) failing to toggle lights properly.
+  - Fixed Harp and Piano interactions not playing their instrument sounds.
+- **Audio & script stability fixes**:
+  - Fixed sound playback calls that passed extra arguments to `Sound.PlaySchemaAtObject` / `Sound.PlaySchemaAmbient`, and isolated `LastUse` cooldown state between `Instrument` and `WhistleCall`.
+
 ### v1.0.0-beta.4
 - **Thief II Fan Mission (FM) converter & preflight scanner (Beta)**: Added single-FM and batch-folder conversion in both GUI and CLI (`--fm`), preflight compatibility scanning (`--fm-scan`), and combined Thief II campaign + FM builds (`--thief2` + `--fm`).
 - **On-demand `tnhScript 3` & external script packs**: Automatically downloads and caches `tnhScript 3` (GPLv3, `whoopdedo/tnhscript`) when needed (`--download-tnhscript` or GUI toggle), and adds `--script-pack` / `--install-script-dlls` for external Squirrel and 64-bit native script packs.
@@ -110,6 +127,7 @@ On Windows, cross-compilation from Linux is also supported via `cargo-xwin` or G
 
 - **[@Schnitzee](https://github.com/Schnitzee)** — [Thief2-Remastered-Nightdive](https://github.com/Schnitzee/Thief2-Remastered-Nightdive): runtime testing, Squirrel script fixes, and mission DML/material patches adapted into this installer.
 - **[@petergeneric](https://github.com/petergeneric)** — broader DDS texture conversion support (24-bpp RGB and partial DXT edge blocks, [PR #1](https://github.com/Aftonstjarna/thief-2-impatient-edition/pull/1)).
+- **[@IanGleeson](https://github.com/IanGleeson)** — [Taffer's Mods](https://github.com/IanGleeson/taffer-thief-mods) (`Weapon Wheel+` `::TPWheelRegistry` public registration API used for optional `tfwheel.kpf` integration).
 
 ---
 
