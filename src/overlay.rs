@@ -261,6 +261,24 @@ mod tests {
     }
 
     #[test]
+    fn test_t2_diff_fix_preserves_player_inventory() {
+        let df = OVERLAY_SCRIPTS
+            .iter()
+            .find(|s| s.kpf_path == "sq_scripts/T2_DiffFix.nut")
+            .expect("T2_DiffFix.nut present");
+        let txt = std::str::from_utf8(df.bytes).expect("valid UTF-8");
+        for needle in [
+            "function IsHeldByPlayer(oid, player)",
+            "Object.Named(\"Player\")",
+            "Link.AnyExist(\"Contains\", player, oid)",
+            "IsHeldByPlayer(item[0], player)",
+            "IsHeldByPlayer(oid, player)",
+        ] {
+            assert!(txt.contains(needle), "Missing {} in T2_DiffFix.nut", needle);
+        }
+    }
+
+    #[test]
     fn test_t2_gen_registers_tp_wheel_entries() {
         let gen = OVERLAY_SCRIPTS
             .iter()

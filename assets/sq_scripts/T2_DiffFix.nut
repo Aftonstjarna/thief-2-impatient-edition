@@ -44,9 +44,26 @@ class T2DiffFix extends SqRootScript
         return sum;
     }
 
-    function CleanDestroyObj(oid)
+    function IsHeldByPlayer(oid, player)
     {
-        if (!Object.Exists(oid))
+        if (player == 0 || !Object.Exists(player) || !Object.Exists(oid))
+            return false;
+        if (oid == player)
+            return true;
+        if (Link.AnyExist("Contains", player, oid))
+            return true;
+        foreach (l in Link.GetAll("Contains", player))
+        {
+            local child = LinkDest(l);
+            if (Object.Exists(child) && Link.AnyExist("Contains", child, oid))
+                return true;
+        }
+        return false;
+    }
+
+    function CleanDestroyObj(oid, player)
+    {
+        if (!Object.Exists(oid) || IsHeldByPlayer(oid, player))
             return 0;
 
         local removedLoot = 0;
@@ -57,10 +74,10 @@ class T2DiffFix extends SqRootScript
         }
         foreach (item in items)
         {
-            removedLoot += CleanDestroyObj(item);
+            removedLoot += CleanDestroyObj(item, player);
         }
 
-        if (!Object.Exists(oid))
+        if (!Object.Exists(oid) || IsHeldByPlayer(oid, player))
             return removedLoot;
 
         removedLoot += GetObjLootValue(oid);
@@ -116,16 +133,23 @@ class T2DiffFix extends SqRootScript
             diff = Quest.Get("Difficulty");
         if (diff == null || diff < 0 || diff > 3)
             diff = 0;
+        local player = Object.Named("Player");
         local bit = 1 << diff;
         local entry = T2_DIFF_OBJS[mis];
         local cleaned = 0;
+        local skippedInv = 0;
         local removedLoot = 0;
 
         foreach (item in entry.dd)
         {
             if ((item[1] & bit) != 0 && Object.Exists(item[0]))
             {
-                removedLoot += CleanDestroyObj(item[0]);
+                if (IsHeldByPlayer(item[0], player))
+                {
+                    skippedInv++;
+                    continue;
+                }
+                removedLoot += CleanDestroyObj(item[0], player);
                 cleaned++;
             }
         }
@@ -133,7 +157,12 @@ class T2DiffFix extends SqRootScript
         {
             if ((item[1] & bit) == 0 && Object.Exists(item[0]))
             {
-                removedLoot += CleanDestroyObj(item[0]);
+                if (IsHeldByPlayer(item[0], player))
+                {
+                    skippedInv++;
+                    continue;
+                }
+                removedLoot += CleanDestroyObj(item[0], player);
                 cleaned++;
             }
         }
@@ -150,6 +179,6 @@ class T2DiffFix extends SqRootScript
             }
         }
 
-        print("[T2DiffFix] " + mis + " diff=" + diff + " cleaned=" + cleaned + " removed_loot=" + removedLoot + "\n");
+        print("[T2DiffFix] " + mis + " diff=" + diff + " cleaned=" + cleaned + " skipped_inv=" + skippedInv + " removed_loot=" + removedLoot + "\n");
     }
 }
