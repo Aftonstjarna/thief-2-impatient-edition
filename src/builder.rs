@@ -1,6 +1,6 @@
 use crate::darkdb::{generate_trapflags_dml, parse_dark_db};
 use crate::detect::{find_ci_path, T2_MISSION_NUMS};
-use crate::dml::patch_dml_content;
+use crate::dml::{ensure_script_directives, extract_unfingerprinted_dbmod_scripts, patch_dml_content};
 use crate::ffmpeg::{convert_movies_parallel, extract_mission_thumbs_only, MovieJob};
 use crate::imgconv::{
     composite_map_highlight_pcx_to_png, dds_to_png, decode_pcx_to_rgba, make_campaign_image_png,
@@ -1327,6 +1327,57 @@ fn stage_dynamic_trapflags_dmls(
     }
 }
 
+fn hoist_mission_dbmod_scripts(
+    filtered: &mut BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) {
+    let mut by_mission: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen_by_mission: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for (low, entry) in filtered.iter() {
+        let Some(sub) = low.strip_prefix("dbmods/") else {
+            continue;
+        };
+        if !sub.ends_with(".dml") {
+            continue;
+        }
+        let Some((mis_dir, rest)) = sub.split_once('/') else {
+            continue;
+        };
+        if rest.contains('/') || !mis_dir.ends_with(".mis") {
+            continue;
+        }
+        let Ok(raw) = entry.src.read_bytes(opened_zips) else {
+            continue;
+        };
+        for mname in extract_unfingerprinted_dbmod_scripts(&raw) {
+            if mname.eq_ignore_ascii_case("squirrel") {
+                continue;
+            }
+            let seen = seen_by_mission.entry(mis_dir.to_string()).or_default();
+            if seen.insert(mname.to_ascii_lowercase()) {
+                by_mission
+                    .entry(mis_dir.to_string())
+                    .or_default()
+                    .push(mname);
+            }
+        }
+    }
+
+    for (mis_name, mods) in by_mission {
+        if mods.is_empty() {
+            continue;
+        }
+        let dml_key = format!("{}.dml", mis_name);
+        let raw = filtered
+            .get(&dml_key)
+            .and_then(|e| e.src.read_bytes(opened_zips).ok())
+            .unwrap_or_else(|| b"DML1\r\n".to_vec());
+        let updated = ensure_script_directives(&raw, &mods);
+        stage_memory(filtered, dml_key, updated);
+    }
+}
+
 fn stage_overlay_and_trapflags(
     logo_pcx_bytes: Option<&[u8]>,
     mut mission_thumbs: HashMap<u32, Vec<u8>>,
@@ -1354,6 +1405,7 @@ fn stage_overlay_and_trapflags(
     }
 
     stage_dynamic_trapflags_dmls(filtered, opened_zips);
+    hoist_mission_dbmod_scripts(filtered, opened_zips);
     Ok(())
 }
 
@@ -2083,5 +2135,48 @@ mod tests {
         assert_eq!(got_fallback, stock_sconce);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_hoist_mission_dbmod_scripts_hoists_overlay_modules_into_root_mission_dmls() {
+        let mut filtered = BTreeMap::new();
+        for ov in OVERLAY_DMLS {
+            stage_memory(&mut filtered, ov.kpf_path, ov.bytes.to_vec());
+        }
+        stage_memory(
+            &mut filtered,
+            "miss6.mis.dml",
+            b"DML1\r\n\r\nFINGERPRINT\r\n{\r\n\tQVAR T2origmis == 1\r\n}\r\n\r\n#script \"nvscript\"\r\n".to_vec(),
+        );
+
+        let mut opened = HashMap::new();
+        hoist_mission_dbmod_scripts(&mut filtered, &mut opened);
+
+        let read_dml = |k: &str, opened: &mut HashMap<PathBuf, ZipArchive<File>>| -> String {
+            let b = filtered
+                .get(k)
+                .unwrap_or_else(|| panic!("missing {}", k))
+                .src
+                .read_bytes(opened)
+                .unwrap();
+            String::from_utf8(b).unwrap()
+        };
+
+        let m6 = read_dml("miss6.mis.dml", &mut opened);
+        let fp_end = m6.find('}').unwrap();
+        let convict_pos = m6.find("#script \"convict\"").unwrap();
+        assert!(convict_pos > fp_end);
+
+        for (k, expected) in [
+            ("miss5.mis.dml", "#script \"miss12\""),
+            ("miss10.mis.dml", "#script \"miss12\""),
+            ("miss15.mis.dml", "#script \"miss12\""),
+            ("miss7.mis.dml", "#script \"miss03\""),
+            ("miss9.mis.dml", "#script \"miss11\""),
+            ("miss16.mis.dml", "#script \"miss11\""),
+        ] {
+            let txt = read_dml(k, &mut opened);
+            assert!(txt.contains(expected), "{} missing {}", k, expected);
+        }
     }
 }

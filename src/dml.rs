@@ -9,6 +9,47 @@ pub fn ensure_script_directives_lines(lines: &mut Vec<String>, modules: &[String
         .iter()
         .position(|l| l.trim().eq_ignore_ascii_case("DML1"))
         .map_or(0, |pos| pos + 1);
+    let mut probe = insert_pos;
+    while probe < lines.len() {
+        let code = lines[probe].split("//").next().unwrap_or("").trim();
+        if code.is_empty() {
+            probe += 1;
+            continue;
+        }
+        let low = code.to_ascii_lowercase();
+        let is_fp = low
+            .strip_prefix("fingerprint")
+            .or_else(|| low.strip_prefix("!fingerprint"))
+            .is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with(char::is_whitespace)
+                    || rest.starts_with('{')
+            });
+        if is_fp {
+            let mut depth = 0i32;
+            let mut saw_open = false;
+            let mut end_idx = None;
+            for (idx, line) in lines.iter().enumerate().skip(probe) {
+                let c = line.split("//").next().unwrap_or("");
+                for ch in c.chars() {
+                    if ch == '{' {
+                        depth += 1;
+                        saw_open = true;
+                    } else if ch == '}' && saw_open {
+                        depth -= 1;
+                    }
+                }
+                if saw_open && depth == 0 {
+                    end_idx = Some(idx);
+                    break;
+                }
+            }
+            if let Some(end) = end_idx {
+                insert_pos = end + 1;
+            }
+        }
+        break;
+    }
     let mut inserted_sep = false;
 
     for module in modules {
@@ -393,5 +434,21 @@ Create "Marker" "Goal0Trig"
         assert!(patched.contains("Create \"Marker\" \"Goal0Trig\""));
         assert!(patched.contains("+Link 271 270 \"ScriptParams\""));
         assert!(patched.contains("+ObjProp 359 \"BlockFrob\""));
+    }
+
+    #[test]
+    fn test_ensure_script_directives_inserts_after_fingerprint_block() {
+        let src = b"DML1\r\n\r\n//Eavesdropping\r\n\r\nFINGERPRINT\r\n{\r\n\tQVAR T2origmis == 1\r\n}\r\n\r\n#script \"nvscript\"\r\n-MetaProp 1023 \"MatWood\"\r\n";
+        let mods = vec!["convict".to_string()];
+        let once = ensure_script_directives(src, &mods);
+        let once_str = String::from_utf8(once.clone()).unwrap();
+        let fp_end = once_str.find('}').expect("closing brace");
+        let convict_pos = once_str
+            .find("#script \"convict\"")
+            .expect("convict directive inserted");
+        assert!(convict_pos > fp_end, "must insert #script after FINGERPRINT block");
+        assert_eq!(once_str.matches("#script \"convict\"").count(), 1);
+        let twice = String::from_utf8(ensure_script_directives(&once, &mods)).unwrap();
+        assert_eq!(once_str, twice);
     }
 }
