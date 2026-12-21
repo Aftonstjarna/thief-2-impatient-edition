@@ -50,6 +50,19 @@ function T2TweqControl(oid, tweqType, doOp)
         local v = (doOp == eTweqDo.kTweqDoHalt) ? 0 : ((doOp == eTweqDo.kTweqDoReverse) ? 3 : 1);
         Property.Set(oid, "StTweqJoints", "Joint1AnimS", v);
     }
+    else if (tweqType == eTweqType.kTweqTypeRotate && Property.Possessed(oid, "StTweqRotate"))
+    {
+        local v = (doOp == eTweqDo.kTweqDoHalt) ? 0 : ((doOp == eTweqDo.kTweqDoReverse) ? 3 : 1);
+        Property.Set(oid, "StTweqRotate", "AnimS", v);
+        local axis = 1;
+        if (Property.Possessed(oid, "CfgTweqRotate"))
+        {
+            local p = Property.Get(oid, "CfgTweqRotate", "Primary Axis");
+            if (p != null && p >= 1 && p <= 3)
+                axis = p;
+        }
+        Property.Set(oid, "StTweqRotate", "Axis " + axis + "AnimS", v);
+    }
 }
 
 function T2ConsumeStack(oid)
@@ -1345,20 +1358,31 @@ class T2RotateLever extends SqRootScript
 
     function OnTurnOn() { Move(true); }
     function OnTurnOff() { Move(false); }
+    function OnGoForward() { Move(true); }
+    function OnGoBackward() { Move(false); }
+    function OnToggle() { Move(!TargetIsOn()); }
+    function OnToggleNoSE() { Move(!TargetIsOn()); }
+    function OnTarget_() { Reply(TargetIsOn()); }
+
+    function StateIsOn(oid, prop)
+    {
+        local animS = Property.Get(oid, prop, "AnimS").tointeger();
+        return ((animS & 1) != 0) ? ((animS & 2) == 0) : ((animS & 2) != 0);
+    }
 
     function OnSynchUp()
     {
         local source = message().from;
-        local stateProperty = Property.Possessed(source, "StTweqJoints") ? "StTweqJoints" : "StTweqRot";
+        local stateProperty = Property.Possessed(source, "StTweqJoints") ? "StTweqJoints" : "StTweqRotate";
         if (Property.Possessed(source, stateProperty))
-            Move((Property.Get(source, stateProperty, "AnimS") & 2) == 0);
+            Move(StateIsOn(source, stateProperty));
     }
 
     function TargetIsOn()
     {
         if (IsDataSet("TargetOn"))
             return GetData("TargetOn");
-        return Property.Possessed(self, "StTweqRot") && (Property.Get(self, "StTweqRot", "AnimS") & 2) != 0;
+        return Property.Possessed(self, "StTweqRotate") && StateIsOn(self, "StTweqRotate");
     }
 
     function Move(turnOn)
@@ -1368,9 +1392,18 @@ class T2RotateLever extends SqRootScript
         SetData("TargetOn", turnOn);
         T2TweqControl(self, eTweqType.kTweqTypeRotate,
             turnOn ? eTweqDo.kTweqDoForward : eTweqDo.kTweqDoReverse);
-        Sound.PlayEnvSchema(self, turnOn ? "Event StateChange DirectionState Forward" :
-            "Event StateChange DirectionState Reverse", self, 0);
-        Link.BroadcastOnAllLinks(self, "SynchUp", "~FrobProxy");
+        Sound.PlayEnvSchema(self, turnOn ? "Event StateChange, DirectionState Forward" :
+            "Event StateChange, DirectionState Reverse", self, 0, eEnvSoundLoc.kEnvSoundAtObjLoc);
+        foreach (link in Link.GetAll("~FrobProxy", self))
+        {
+            local dst = LinkDest(link);
+            if (!Object.Exists(dst))
+                continue;
+            if (Property.Possessed(dst, "StTweqRotate"))
+                PostMessage(dst, "SynchUp");
+            else
+                PostMessage(dst, turnOn ? "GoForward" : "GoBackward");
+        }
     }
 
     function OnTweqComplete()
@@ -1418,7 +1451,7 @@ class DoubleButton extends SqRootScript
     function OnSynchUp()
     {
         local source = message().from;
-        local stateProperty = Property.Possessed(source, "StTweqJoints") ? "StTweqJoints" : "StTweqRot";
+        local stateProperty = Property.Possessed(source, "StTweqJoints") ? "StTweqJoints" : "StTweqRotate";
         if (Property.Possessed(source, stateProperty))
         {
             local animS = Property.Get(source, stateProperty, "AnimS").tointeger();

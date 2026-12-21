@@ -321,4 +321,30 @@ mod tests {
             assert!(txt.contains(needle), "Missing {} in T2_Gen.nut", needle);
         }
     }
+
+    #[test]
+    fn test_torchlever_dml_and_rotate_lever_script_fixes() {
+        let traps = super::OVERLAY_DMLS
+            .iter()
+            .find(|f| f.kpf_path == "dbmods/99_t2_traps_fix.dml")
+            .expect("99_t2_traps_fix.dml present");
+        let traps_txt = std::str::from_utf8(traps.bytes).expect("valid UTF-8");
+        assert!(traps_txt.contains("+ObjProp \"TorchLever\" \"Scripts\""));
+        assert!(!traps_txt.contains("\nObjProp \"TorchLever\" \"Scripts\""));
+        assert!(traps_txt.contains("\"Script 0\" \"T2RotateLever\""));
+        assert!(traps_txt.contains("\"Don't Inherit\" TRUE"));
+
+        let gen = OVERLAY_SCRIPTS
+            .iter()
+            .find(|s| s.kpf_path == "sq_scripts/T2_Gen.nut")
+            .expect("T2_Gen.nut present");
+        let gen_txt = std::str::from_utf8(gen.bytes).expect("valid UTF-8");
+        assert!(
+            !gen_txt.contains("\"StTweqRot\""),
+            "T2_Gen.nut must use StTweqRotate instead of truncated StTweqRot"
+        );
+        assert!(gen_txt.contains("function StateIsOn(oid, prop)"));
+        assert!(gen_txt.contains("StTweqRotate"));
+        assert!(gen_txt.contains("PostMessage(dst, turnOn ? \"GoForward\" : \"GoBackward\");"));
+    }
 }

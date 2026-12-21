@@ -423,7 +423,11 @@ fn append_safe_trap_archetypes(gam: &DarkDbChunkData, body: &mut String) {
         if !safe_to_patch {
             continue;
         }
-        body.push_str(&format!("ObjProp \"{}\" \"Scripts\"\r\n{{\r\n\t\"Script 0\" \"{}\"\r\n", arch, target_s0));
+        let op = if direct.is_none() { "+ObjProp" } else { "ObjProp" };
+        body.push_str(&format!(
+            "{} \"{}\" \"Scripts\"\r\n{{\r\n\t\"Script 0\" \"{}\"\r\n",
+            op, arch, target_s0
+        ));
         if dont_inh {
             body.push_str("\t\"Don't Inherit\" TRUE\r\n");
         }
@@ -678,5 +682,18 @@ mod tests {
         let nut = generate_fm_diff_fix_nut(&diffs);
         assert!(nut.contains("miss20 = { dd = [[42, 3]], dp = [] }"));
         assert!(nut.contains("class T2DiffFix extends SqRootScript"));
+    }
+
+    #[test]
+    fn test_safe_gam_compat_adds_torchlever_scripts_with_plus_objprop() {
+        let mut sym = Vec::new();
+        push_sym_rec(&mut sym, -3090, "TorchLever");
+        let gam_bytes = build_mock_dark_db(&[("P$SymName", &sym)]);
+        let gam = parse_dark_db(&gam_bytes).expect("gam");
+        let compat = generate_safe_gam_compat_dml(&gam).expect("compat dml");
+        assert!(compat.contains("+ObjProp \"TorchLever\" \"Scripts\""));
+        assert!(compat.contains("\"Script 0\" \"T2RotateLever\""));
+        assert!(compat.contains("\"Don't Inherit\" TRUE"));
+        assert!(!compat.contains("\nObjProp \"TorchLever\" \"Scripts\""));
     }
 }
