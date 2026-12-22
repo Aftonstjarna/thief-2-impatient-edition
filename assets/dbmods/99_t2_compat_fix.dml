@@ -49,3 +49,26 @@ ObjProp "Garrett" "Scripts"
 	"Script 3" ""
 	"Don't Inherit" FALSE
 }
+
+// 5. mosslump (-19) and mosspad (-2446): Thief 1 Remastered's native MossLump hooks
+// PhysMadeNonPhysical, whereas Thief 2's mosslump has Remove on Sleep = FALSE and expects
+// Thief 2 gen.osm's PhysFellAsleep-driven MossLump (which spawns Mosslauncher, copies
+// CfgTweqEmit/StTweqEmit for mosspad's lilmossspore burst, activates the emitter tweq,
+// then enables Remove on Sleep and nudges velocity). Swap to Squirrel T2MossLump.
+ObjProp "mosslump" "Scripts"
+{
+	"Script 0" "T2MossLump"
+	"Script 1" ""
+	"Script 2" ""
+	"Script 3" ""
+	"Don't Inherit" FALSE
+}
+
+ObjProp "mosspad" "Scripts"
+{
+	"Script 0" "T2MossLump"
+	"Script 1" ""
+	"Script 2" ""
+	"Script 3" ""
+	"Don't Inherit" FALSE
+}

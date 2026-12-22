@@ -376,4 +376,34 @@ mod tests {
             assert!(fixes_txt.contains(needle), "Missing {} in T2_Fixes.nut", needle);
         }
     }
+
+    #[test]
+    fn test_moss_lump_fix_wired_in_dml_and_script() {
+        let compat = super::OVERLAY_DMLS
+            .iter()
+            .find(|f| f.kpf_path == "dbmods/99_t2_compat_fix.dml")
+            .expect("99_t2_compat_fix.dml present");
+        let compat_txt = std::str::from_utf8(compat.bytes).expect("valid UTF-8");
+        assert!(compat_txt.contains("ObjProp \"mosslump\" \"Scripts\""));
+        assert!(compat_txt.contains("ObjProp \"mosspad\" \"Scripts\""));
+        assert!(compat_txt.contains("\"Script 0\" \"T2MossLump\""));
+
+        let fixes = OVERLAY_SCRIPTS
+            .iter()
+            .find(|s| s.kpf_path == "sq_scripts/T2_Fixes.nut")
+            .expect("T2_Fixes.nut present");
+        let fixes_txt = std::str::from_utf8(fixes.bytes).expect("valid UTF-8");
+        for needle in [
+            "class T2MossLump extends SqRootScript",
+            "ePhysScriptMsgType.kFellAsleepMsg",
+            "Object.Named(\"Mosslauncher\")",
+            "Property.CopyFrom(launcher, \"CfgTweqEmit\", self);",
+            "Property.CopyFrom(launcher, \"StTweqEmit\", self);",
+            "eTweqType.kTweqTypeEmitter",
+            "\"Remove on Sleep\"",
+            "vector(0.0, 0.0, -2.0)",
+        ] {
+            assert!(fixes_txt.contains(needle), "Missing {} in T2_Fixes.nut", needle);
+        }
+    }
 }

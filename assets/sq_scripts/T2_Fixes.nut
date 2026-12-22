@@ -454,3 +454,56 @@ class T2GasFlameFix extends SqRootScript
         ApplyGasFlame(false);
     }
 }
+
+// Port of retail Thief 2 gen.osm MossLump (0x10027160..0x100275fd).
+// Native Thief 1 gen-windows-x86_64.dll MossLump hooks PhysMadeNonPhysical, which never
+// fires on Thief 2's mosslump because T2 dark.gam sets PhysType "Remove on Sleep" = FALSE.
+class T2MossLump extends SqRootScript
+{
+    function OnBeginScript()
+    {
+        if (!IsDataSet("HaveMossed"))
+            SetData("HaveMossed", 0);
+        Physics.SubscribeMsg(self, ePhysScriptMsgType.kFellAsleepMsg);
+    }
+
+    function OnEndScript()
+    {
+        Physics.UnsubscribeMsg(self, ePhysScriptMsgType.kFellAsleepMsg);
+    }
+
+    function OnPhysFellAsleep()
+    {
+        if (!IsDataSet("HaveMossed") || GetData("HaveMossed") == 0)
+        {
+            SetData("HaveMossed", 1);
+
+            local arch = Object.Named("Mosslauncher");
+            local launcher = (arch != 0) ? Object.Create(arch) : 0;
+            if (launcher != 0)
+            {
+                Object.Teleport(launcher, vector(0.0, 0.0, 0.0), vector(0.0, 0.0, 0.0), self);
+                if (Property.Possessed(self, "CfgTweqEmit"))
+                    Property.CopyFrom(launcher, "CfgTweqEmit", self);
+                if (Property.Possessed(self, "StTweqEmit"))
+                    Property.CopyFrom(launcher, "StTweqEmit", self);
+
+                local react = ActReact.GetReactionNamed("tweq_control");
+                if (react != 0)
+                    ActReact.React(react, 1.0, launcher, 0, eTweqType.kTweqTypeEmitter, eTweqDo.kTweqDoActivate);
+                else if (Property.Possessed(launcher, "StTweqEmit"))
+                    Property.Set(launcher, "StTweqEmit", "AnimS", 1);
+            }
+
+            if (Property.Possessed(self, "PhysType"))
+                Property.Set(self, "PhysType", "Remove on Sleep", true);
+            try { Physics.SetVelocity(self, vector(0.0, 0.0, -2.0)); } catch (e) {}
+        }
+    }
+
+    function OnTimer()
+    {
+        if (message().name == "ReSleepMe")
+            Object.Teleport(self, vector(0.0, 0.0, 0.1), vector(0.0, 0.0, 0.0), self);
+    }
+}
