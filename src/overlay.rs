@@ -406,4 +406,29 @@ mod tests {
             assert!(fixes_txt.contains(needle), "Missing {} in T2_Fixes.nut", needle);
         }
     }
+
+    #[test]
+    fn test_worker_bot_scripts_match_retail_gen_osm() {
+        let gen = OVERLAY_SCRIPTS
+            .iter()
+            .find(|s| s.kpf_path == "sq_scripts/T2_Gen.nut")
+            .expect("T2_Gen.nut present");
+        let gen_txt = std::str::from_utf8(gen.bytes).expect("valid UTF-8");
+        for needle in [
+            "level <= eAIScriptAlertLevel.kLowAlert && oldLevel > eAIScriptAlertLevel.kLowAlert",
+            "Property.Remove(self, \"AI_AlertCap\");",
+            "SetOneShotTimer(\"Uncap\", 1.0);",
+            "AI.MakeGotoObjLoc(self, nm, 1, 1);",
+        ] {
+            assert!(gen_txt.contains(needle), "Missing {} in T2_Gen.nut", needle);
+        }
+        assert!(
+            !gen_txt.contains("AI.SetMinimumAlert(self, moderate)"),
+            "NoticesPlayerBumps must not stamp AI_AlertCap via SetMinimumAlert"
+        );
+        assert!(
+            !gen_txt.contains("AI.SetMinimumAlert(self, 1)"),
+            "ReactsNoisemakers must not stamp AI_AlertCap via SetMinimumAlert"
+        );
+    }
 }

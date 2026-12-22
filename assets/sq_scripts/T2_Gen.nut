@@ -1039,23 +1039,37 @@ class WorkerRobot extends SqRootScript
             KillTimer(GetData("SearchTimer"));
             ClearData("SearchTimer");
         }
-        if (Object.Exists("M-WorkBot-Searching") && Object.HasMetaProperty(self, "M-WorkBot-Searching"))
-            Object.RemoveMetaProperty(self, "M-WorkBot-Searching");
+        local mp = Object.Named("M-WorkBot-Searching");
+        while (mp != 0 && Object.HasMetaProperty(self, mp))
+            Object.RemoveMetaProperty(self, mp);
+    }
+
+    function PullCameraOut()
+    {
+        local mp = Object.Named("M-WorkBot-CameraOut");
+        if (mp != 0 && !Object.HasMetaProperty(self, mp))
+            Object.AddMetaProperty(self, mp);
+    }
+
+    function PutCameraAway()
+    {
+        local mp = Object.Named("M-WorkBot-CameraOut");
+        while (mp != 0 && Object.HasMetaProperty(self, mp))
+            Object.RemoveMetaProperty(self, mp);
     }
 
     function OnAlertness()
     {
         local level = message().level;
+        local oldLevel = message().oldLevel;
         if (level == eAIScriptAlertLevel.kHighAlert)
         {
             StopSearch();
-            if (Object.Exists("M-WorkBot-CameraOut") && !Object.HasMetaProperty(self, "M-WorkBot-CameraOut"))
-                Object.AddMetaProperty(self, "M-WorkBot-CameraOut");
+            PullCameraOut();
         }
-        else if (level == eAIScriptAlertLevel.kNoAlert)
+        else if (level <= eAIScriptAlertLevel.kLowAlert && oldLevel > eAIScriptAlertLevel.kLowAlert)
         {
-            if (Object.Exists("M-WorkBot-CameraOut") && Object.HasMetaProperty(self, "M-WorkBot-CameraOut"))
-                Object.RemoveMetaProperty(self, "M-WorkBot-CameraOut");
+            PutCameraAway();
         }
     }
 
@@ -1063,22 +1077,27 @@ class WorkerRobot extends SqRootScript
     {
         if (IsDataSet("SearchTimer"))
             KillTimer(GetData("SearchTimer"));
-        if (Object.Exists("M-WorkBot-Searching") && !Object.HasMetaProperty(self, "M-WorkBot-Searching"))
-            Object.AddMetaProperty(self, "M-WorkBot-Searching");
-        SetData("SearchTimer", SetOneShotTimer("DoneSearching", 17.0));
+        local mp = Object.Named("M-WorkBot-Searching");
+        if (mp != 0 && !Object.HasMetaProperty(self, mp))
+            Object.AddMetaProperty(self, mp);
         AI.Signal(self, "TurnAround");
+        SetData("SearchTimer", SetOneShotTimer("DoneSearching", 17.0));
     }
 
     function OnDoneATurnAround()
     {
-        if (Object.HasMetaProperty(self, "M-WorkBot-Searching"))
+        local mp = Object.Named("M-WorkBot-Searching");
+        if (mp != 0 && Object.HasMetaProperty(self, mp))
             AI.Signal(self, "TurnAround");
     }
 
     function OnDoISearch_()
     {
-        Reply(Object.HasMetaProperty(self, "M-WorkBot-Searching") ||
-            Object.HasMetaProperty(self, "M-WorkBot-CameraOut") ? 0 : 1);
+        local searching = Object.Named("M-WorkBot-Searching");
+        local camOut = Object.Named("M-WorkBot-CameraOut");
+        local busy = (searching != 0 && Object.HasMetaProperty(self, searching)) ||
+            (camOut != 0 && Object.HasMetaProperty(self, camOut));
+        Reply(busy ? 0 : 1);
     }
 
     function OnTimer()
@@ -1108,33 +1127,27 @@ class NoticesPlayerBumps extends SqRootScript
         local coll = 0;
         try { coll = message().collObj; } catch (e) {}
         local player = T2FindPlayer();
-        local moderate = eAIScriptAlertLevel.kModerateAlert;
-        if (!player || coll != player || AI.GetAlertLevel(self) > moderate)
+        if (!player || coll != player)
             return;
 
-        if (IsDataSet("BumpTimer"))
-            KillTimer(GetData("BumpTimer"));
-        else
+        local level = Property.Possessed(self, "AI_Alertness")
+            ? Property.Get(self, "AI_Alertness", "Level")
+            : AI.GetAlertLevel(self);
+        if (level < eAIScriptAlertLevel.kModerateAlert)
         {
-            local minimum = Property.Possessed(self, "AI_AlertCap")
-                ? Property.Get(self, "AI_AlertCap", "Min level")
-                : null;
-            SetData("BeforeBump", minimum == null ? eAIScriptAlertLevel.kNoAlert : minimum);
+            Property.Set(self, "AI_AlertCap", "Min level", eAIScriptAlertLevel.kModerateAlert);
+            SetOneShotTimer("Uncap", 1.0);
         }
-        AI.SetMinimumAlert(self, moderate);
-        SetData("BumpTimer", SetOneShotTimer("RestoreBumpAlert", 1.0));
     }
 
     function OnTimer()
     {
-        if (message().name != "RestoreBumpAlert" || !IsDataSet("BumpTimer"))
-            return;
-
-        if (Property.Possessed(self, "AI_AlertCap") &&
-            Property.Get(self, "AI_AlertCap", "Min level") == eAIScriptAlertLevel.kModerateAlert)
-            AI.SetMinimumAlert(self, GetData("BeforeBump"));
-        ClearData("BeforeBump");
-        ClearData("BumpTimer");
+        local name = message().name;
+        if (name == "Uncap" || name == "RestoreBumpAlert")
+        {
+            if (Property.Possessed(self, "AI_AlertCap"))
+                Property.Remove(self, "AI_AlertCap");
+        }
     }
 }
 
@@ -2235,12 +2248,29 @@ class SuspiciousReactions extends SqRootScript
 
 class ReactsNoisemakers extends SqRootScript
 {
+    function OnBeginScript()
+    {
+        if (!IsDataSet("NoiseTrack"))
+            SetData("NoiseTrack", 0);
+    }
+
     function OnSignalAI()
     {
         local sig = "";
         try { sig = message().signal; } catch (e) {}
-        if (sig.find("noisemaker") == 0)
-            AI.SetMinimumAlert(self, 1);
+        local idx = sig.find("noisemaker");
+        if (idx == null)
+            return;
+        local tail = sig.slice(idx + 10);
+        local nm = 0;
+        try { nm = tail.tointeger(); } catch (e) { nm = 0; }
+        if (nm <= 0 || !Object.Exists(nm))
+            return;
+        if (!IsDataSet("NoiseTrack") || GetData("NoiseTrack") != nm)
+        {
+            SetData("NoiseTrack", nm);
+            AI.MakeGotoObjLoc(self, nm, 1, 1);
+        }
     }
 }
 
