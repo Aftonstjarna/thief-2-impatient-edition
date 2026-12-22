@@ -65,22 +65,6 @@ function T2TweqControl(oid, tweqType, doOp)
     }
 }
 
-function T2ConsumeStack(oid)
-{
-    if (!Object.Exists(oid))
-        return;
-    if (Property.Possessed(oid, "StackCount"))
-    {
-        local cnt = Property.Get(oid, "StackCount");
-        if (cnt > 1)
-        {
-            Property.SetSimple(oid, "StackCount", cnt - 1);
-            return;
-        }
-    }
-    Object.Destroy(oid);
-}
-
 function T2FindPlayer()
 {
     return Object.Named("Player");
@@ -338,6 +322,10 @@ class TimedPotion extends SqRootScript
 {
     function OnFrobInvEnd()
     {
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (aborted)
+            return;
         if (Object.InheritsFrom(self, "HealingPotion"))
             return;
 
@@ -347,7 +335,6 @@ class TimedPotion extends SqRootScript
 
         Sound.PlaySchemaAmbient(player, "humgulp");
         PostMessage(player, "StartPotion", self);
-        T2ConsumeStack(self);
     }
 }
 
@@ -355,6 +342,10 @@ class InvisiPotion extends SqRootScript
 {
     function OnFrobInvEnd()
     {
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (aborted)
+            return;
         local player = T2FindPlayer();
         if (player == 0 || !Object.Exists(player))
             return;
@@ -365,7 +356,6 @@ class InvisiPotion extends SqRootScript
 
         local dur = T2GetTimingSec(self, 10.0);
         PostMessage(player, "StartInvis", dur);
-        T2ConsumeStack(self);
     }
 }
 
@@ -460,6 +450,10 @@ class LoGravPotion extends SqRootScript
 {
     function OnFrobInvEnd()
     {
+        local aborted = false;
+        try { aborted = message().Abort; } catch (e) {}
+        if (aborted)
+            return;
         local player = T2FindPlayer();
         if (player == 0 || !Object.Exists(player))
             return;
@@ -475,7 +469,6 @@ class LoGravPotion extends SqRootScript
 
         // Detach restoration timer onto Player via delayed message
         PostMessage(player, "StartLoGrav", dur);
-        T2ConsumeStack(self);
     }
 }
 
@@ -491,7 +484,6 @@ class FlashMine extends SqRootScript
             local m = Object.Create("ActiveFlashMine");
             Object.Teleport(m, Object.Position(player), Object.Facing(player));
         }
-        T2ConsumeStack(self);
     }
 }
 

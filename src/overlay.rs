@@ -321,6 +321,10 @@ mod tests {
         ] {
             assert!(txt.contains(needle), "Missing {} in T2_Gen.nut", needle);
         }
+        assert!(
+            !txt.contains("T2ConsumeStack"),
+            "T2_Gen.nut must rely on engine UseAmmo (InvAction 0x52/0x43) instead of T2ConsumeStack"
+        );
     }
 
     #[test]
