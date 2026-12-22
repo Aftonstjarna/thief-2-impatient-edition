@@ -90,6 +90,9 @@ On Windows, cross-compilation from Linux is also supported via `cargo-xwin` or G
 ### v1.0.0-beta.8
 - **Items Wheel stack count fix**: Fixed the Remastered dynamic Items Wheel showing the wrong or non-updating count when carrying multiple distinct stacks of items that share a base archetype (such as keys in *Eavesdropping*).
 - **Items Wheel 3D icon & color fix**: Fixed the Remastered dynamic Items Wheel rendering the base archetype model instead of each carried item's actual model and color (such as colored keys and the *Shipping Label* in *Shipping ... and Receiving*). Works across *Thief II*, *The Black Parade*, and *Thief: The Dark Project*.
+- **Mission 6 (*First City Bank and Trust*) & campaign room-entry objective fix**: Fixed room-entry objectives (such as *"Get inside the bank."*) failing to complete when colliding *Thief I* mission script modules shadowed `VictoryCheck`, and ported `ResetLockbox` and `HealingWaterFont` cleanly.
+- **Moss Arrow spray & spread fix**: Fixed *Thief II* Moss Arrows spawning only a single lump without spraying spores or spreading into surrounding moss patches.
+- **Mechanist Worker Bot alertness & noisemaker fixes**: Fixed Mechanist Worker Bots getting permanently capped below full alert after player bumps or noisemakers, restored noisemaker investigation, and fixed camera retraction when returning to low alert.
 
 ### v1.0.0-beta.7
 - **Gas lamp flame fix**: Fixed *Thief II* gas lamps rendering as bright white, pink, and red squares under the Remastered visual pack by upgrading `GasFlame` to the Remastered blue flame sprite (`ND-flameprtB`) while preserving doused lamp state across saves.
