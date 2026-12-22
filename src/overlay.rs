@@ -431,4 +431,32 @@ mod tests {
             "ReactsNoisemakers must not stamp AI_AlertCap via SetMinimumAlert"
         );
     }
+
+    #[test]
+    fn test_miss8_courier_locks_note_on_begin_script() {
+        let m79 = OVERLAY_SCRIPTS
+            .iter()
+            .find(|s| s.kpf_path == "sq_scripts/T2_Miss07_09.nut")
+            .expect("T2_Miss07_09.nut present");
+        let txt = std::str::from_utf8(m79.bytes).expect("valid UTF-8");
+        let start = txt
+            .find("class Courier extends Conspirator")
+            .expect("Courier class present");
+        let end = txt[start..]
+            .find("class Moseley extends Conspirator")
+            .expect("Moseley class follows Courier");
+        let courier_block = &txt[start..start + end];
+        assert!(
+            courier_block.contains("function OnBeginScript()"),
+            "Courier must lock TheNote in OnBeginScript"
+        );
+        assert!(
+            courier_block.contains("LockNoteIfAlive();"),
+            "Courier must call LockNoteIfAlive()"
+        );
+        assert!(
+            !courier_block.contains("function OnSim()"),
+            "Courier must not gate LockNoteIfAlive on OnSim"
+        );
+    }
 }

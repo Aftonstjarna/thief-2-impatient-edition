@@ -426,10 +426,9 @@ class Conspirator extends SqRootScript
 
 class Courier extends Conspirator
 {
-    function OnSim()
+    function OnBeginScript()
     {
-        if (message().starting)
-            LockNoteIfAlive();
+        LockNoteIfAlive();
     }
 
     function OnAIModeChange()
