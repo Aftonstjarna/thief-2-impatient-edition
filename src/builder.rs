@@ -493,6 +493,156 @@ fn is_t2_flipped_sconce_bin(low: &str) -> bool {
     )
 }
 
+fn is_t2_inverted_slider_bin(low: &str) -> bool {
+    low == "obj/swchup.bin"
+}
+
+fn neg_f32_le(buf: &mut [u8], off: usize) {
+    let v = -read_f32_le(buf, off);
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn neg_s10(v: u32) -> u32 {
+    let raw = (v & 0x3ff) as i32;
+    let signed = if raw >= 512 { raw - 1024 } else { raw };
+    ((-signed).clamp(-511, 511) as u32) & 0x3ff
+}
+
+/// Flips `subobj[1]`'s sliding axis and origin on a 2+-subobject LGMD v4 model so joint
+/// parameter `p` maps to the opposite endpoint `min_range + max_range - p` while keeping
+/// triangle winding (`det = +1`), world-space vertex positions/normals, and polygon plane
+/// distances invariant.
+fn invert_lgmd_v4_slider_subobj(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 122 || &bytes[0..4] != b"LGMD" || read_u32_le(bytes, 4) != 4 {
+        return None;
+    }
+    let nv = read_u16_le(bytes, 62) as usize;
+    let nvhots = bytes[68] as usize;
+    let nobjs = bytes[69] as usize;
+    if nobjs < 2 {
+        return None;
+    }
+
+    let obj_o = read_u32_le(bytes, 70) as usize;
+    let vhot_o = read_u32_le(bytes, 82) as usize;
+    let pt_o = read_u32_le(bytes, 86) as usize;
+    let lgt_o = read_u32_le(bytes, 90) as usize;
+    let norm_o = read_u32_le(bytes, 94) as usize;
+    let pgon_o = read_u32_le(bytes, 98) as usize;
+    let node_o = read_u32_le(bytes, 102) as usize;
+    let mod_sz = read_u32_le(bytes, 106) as usize;
+
+    let obj_end = obj_o.checked_add(nobjs.checked_mul(93)?)?;
+    let vhot_end = vhot_o.checked_add(nvhots.checked_mul(16)?)?;
+    let pt_end = pt_o.checked_add(nv.checked_mul(12)?)?;
+    if obj_end > bytes.len()
+        || vhot_end > pt_o
+        || pt_end > lgt_o
+        || lgt_o > norm_o
+        || !(norm_o - lgt_o).is_multiple_of(8)
+        || norm_o > pgon_o
+        || !(pgon_o - norm_o).is_multiple_of(12)
+        || pgon_o > node_o
+        || node_o > mod_sz
+        || mod_sz > bytes.len()
+    {
+        return None;
+    }
+
+    let light_cnt = (norm_o - lgt_o) / 8;
+    let norm_cnt = (pgon_o - norm_o) / 12;
+
+    let so = obj_o + 93;
+    let mv = bytes[so + 8];
+    let parm = read_u32_le(bytes, so + 9);
+    let min_range = read_f32_le(bytes, so + 13);
+    let max_range = read_f32_le(bytes, so + 17);
+    let child = i16::from_le_bytes([bytes[so + 69], bytes[so + 70]]);
+    if mv != 2 || parm != 0 || !min_range.is_finite() || !max_range.is_finite() || max_range <= min_range || child != -1 {
+        return None;
+    }
+
+    let vhot_start = read_u16_le(bytes, so + 73) as usize;
+    let num_vhots = read_u16_le(bytes, so + 75) as usize;
+    let vert_start = read_u16_le(bytes, so + 77) as usize;
+    let num_verts = read_u16_le(bytes, so + 79) as usize;
+    let light_start = read_u16_le(bytes, so + 81) as usize;
+    let num_lights = read_u16_le(bytes, so + 83) as usize;
+    let norm_start = read_u16_le(bytes, so + 85) as usize;
+    let num_norms = read_u16_le(bytes, so + 87) as usize;
+    let node_start = read_u16_le(bytes, so + 89) as usize;
+    let num_nodes = read_u16_le(bytes, so + 91) as usize;
+
+    if vhot_start.checked_add(num_vhots)? > nvhots
+        || vert_start.checked_add(num_verts)? > nv
+        || light_start.checked_add(num_lights)? > light_cnt
+        || norm_start.checked_add(num_norms)? > norm_cnt
+        || num_nodes != 1
+    {
+        return None;
+    }
+
+    let n_off = node_o.checked_add(node_start)?;
+    let n_hdr_end = n_off.checked_add(22)?;
+    if n_hdr_end > mod_sz || bytes[n_off] != 4 || bytes[n_off + 1] != 1 {
+        return None;
+    }
+    let node_cnt = read_u16_le(bytes, n_off + 20) as usize;
+    if n_hdr_end.checked_add(node_cnt.checked_mul(2)?)? > mod_sz {
+        return None;
+    }
+
+    let mut out = bytes.to_vec();
+
+    // Shift origin to the opposite endpoint: pos_new = pos + (min_range + max_range) * r0.
+    let span = min_range + max_range;
+    let r0 = [
+        read_f32_le(&out, so + 21),
+        read_f32_le(&out, so + 25),
+        read_f32_le(&out, so + 29),
+    ];
+    for (i, &axis) in r0.iter().enumerate() {
+        let p_off = so + 57 + i * 4;
+        let new_p = read_f32_le(&out, p_off) + span * axis;
+        out[p_off..p_off + 4].copy_from_slice(&new_p.to_le_bytes());
+    }
+
+    // Rotate subobj[1]'s basis 180 degrees around local Z (negate r0 and r1; det stays +1).
+    for i in 0..3 {
+        neg_f32_le(&mut out, so + 21 + i * 4);
+        neg_f32_le(&mut out, so + 33 + i * 4);
+    }
+
+    // Compensate subobj[1]'s local geometry by (x, y, z) -> (-x, -y, z).
+    for i in vhot_start..vhot_start + num_vhots {
+        let off = vhot_o + i * 16;
+        neg_f32_le(&mut out, off + 4);
+        neg_f32_le(&mut out, off + 8);
+    }
+    for i in vert_start..vert_start + num_verts {
+        let off = pt_o + i * 12;
+        neg_f32_le(&mut out, off);
+        neg_f32_le(&mut out, off + 4);
+    }
+    for i in light_start..light_start + num_lights {
+        let off = lgt_o + i * 8 + 4;
+        let packed = read_u32_le(&out, off);
+        let nx = neg_s10(packed >> 22);
+        let ny = neg_s10(packed >> 12);
+        let new_packed = (nx << 22) | (ny << 12) | (packed & 0xfff);
+        out[off..off + 4].copy_from_slice(&new_packed.to_le_bytes());
+    }
+    for i in norm_start..norm_start + num_norms {
+        let off = norm_o + i * 12;
+        neg_f32_le(&mut out, off);
+        neg_f32_le(&mut out, off + 4);
+    }
+    neg_f32_le(&mut out, n_off + 4);
+    neg_f32_le(&mut out, n_off + 8);
+
+    Some(out)
+}
+
 /// Rotates a static single-subobject, single-node LGMD v4 model 180 degrees around Z
 /// `(x, y, z) -> (-x, -y, z)`. Under this rotation triangle winding (`det = +1`) and
 /// polygon plane distances `d = n · p` are invariant.
@@ -543,16 +693,6 @@ fn rotate_lgmd_v4_z180(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    let neg_f32 = |buf: &mut [u8], off: usize| {
-        let v = -read_f32_le(buf, off);
-        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    };
-    let neg_s10 = |v: u32| -> u32 {
-        let raw = (v & 0x3ff) as i32;
-        let signed = if raw >= 512 { raw - 1024 } else { raw };
-        ((-signed).clamp(-511, 511) as u32) & 0x3ff
-    };
-
     let mut out = bytes.to_vec();
 
     // Header bbox_max (24..36) and bbox_min (36..48): swap and negate X/Y, preserve Z.
@@ -566,21 +706,21 @@ fn rotate_lgmd_v4_z180(bytes: &[u8]) -> Option<Vec<u8>> {
     out[40..44].copy_from_slice(&(-old_bmax_y).to_le_bytes());
 
     // Header center (48..60).
-    neg_f32(&mut out, 48);
-    neg_f32(&mut out, 52);
+    neg_f32_le(&mut out, 48);
+    neg_f32_le(&mut out, 52);
 
     // VHots: u32 id + (f32 x, y, z).
     for i in 0..nvhots {
         let off = vhot_o + i * 16;
-        neg_f32(&mut out, off + 4);
-        neg_f32(&mut out, off + 8);
+        neg_f32_le(&mut out, off + 4);
+        neg_f32_le(&mut out, off + 8);
     }
 
     // Vertices: (f32 x, y, z).
     for i in 0..nv {
         let off = pt_o + i * 12;
-        neg_f32(&mut out, off);
-        neg_f32(&mut out, off + 4);
+        neg_f32_le(&mut out, off);
+        neg_f32_le(&mut out, off + 4);
     }
 
     // Lights: u16 mat, u16 pt, u32 packed 10-10-10 normal (X: 22..31, Y: 12..21, Z: 2..11).
@@ -598,13 +738,13 @@ fn rotate_lgmd_v4_z180(bytes: &[u8]) -> Option<Vec<u8>> {
     let norm_cnt = (pgon_o - norm_o) / 12;
     for i in 0..norm_cnt {
         let off = norm_o + i * 12;
-        neg_f32(&mut out, off);
-        neg_f32(&mut out, off + 4);
+        neg_f32_le(&mut out, off);
+        neg_f32_le(&mut out, off + 4);
     }
 
     // MD_NODE_RAW bounding sphere center (node_o + 4..node_o + 12).
-    neg_f32(&mut out, node_o + 4);
-    neg_f32(&mut out, node_o + 8);
+    neg_f32_le(&mut out, node_o + 4);
+    neg_f32_le(&mut out, node_o + 8);
 
     Some(out)
 }
@@ -888,7 +1028,7 @@ fn drop_tier2_hd_model(
     cats: &RemasterCatalogs,
     _opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
 ) -> bool {
-    if is_t2_flipped_sconce_bin(low) {
+    if is_t2_flipped_sconce_bin(low) || is_t2_inverted_slider_bin(low) {
         return false;
     }
     (low.starts_with("mesh/") || (low.starts_with("obj/") && low.ends_with(".bin")))
@@ -1214,6 +1354,15 @@ pub(crate) fn filter_and_transform_entries(
                 .and_then(|ee| rotate_lgmd_v4_z180(&ee))
             {
                 stage_memory(&mut filtered, item.canon_path, rotated);
+                continue;
+            }
+        }
+        if opts.unshadow_tier2 && is_t2_inverted_slider_bin(&low) {
+            if let Some(inverted) = cats
+                .read_mods_thiefee_entry(&low, opened_zips)
+                .and_then(|ee| invert_lgmd_v4_slider_subobj(&ee))
+            {
+                stage_memory(&mut filtered, item.canon_path, inverted);
                 continue;
             }
         }
@@ -2159,6 +2308,285 @@ mod tests {
             .read_bytes(&mut opened)
             .unwrap();
         assert_eq!(got_fallback, stock_sconce);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn make_test_slider_lgmd_v4() -> Vec<u8> {
+        let obj_o = 132usize;
+        let vhot_o = obj_o + 93 * 2;
+        let pt_o = vhot_o + 16; // 1 vhot (belongs to subobj[1])
+        let lgt_o = pt_o + 12 * 2; // 2 verts (0: subobj[0], 1: subobj[1])
+        let norm_o = lgt_o + 8 * 2; // 2 lights (0: subobj[0], 1: subobj[1])
+        let pgon_o = norm_o + 12 * 2; // 2 norms (0: subobj[0], 1: subobj[1])
+        let node_o = pgon_o;
+        let n1_rel = 26usize; // mimic 4-byte gap between subobj[0] node and subobj[1] node
+        let mod_sz = node_o + n1_rel + 22;
+
+        let mut b = vec![0u8; mod_sz];
+        b[0..4].copy_from_slice(b"LGMD");
+        b[4..8].copy_from_slice(&4u32.to_le_bytes());
+        b[62..64].copy_from_slice(&2u16.to_le_bytes()); // nv
+        b[68] = 1; // nvhots
+        b[69] = 2; // nobjs
+        b[70..74].copy_from_slice(&(obj_o as u32).to_le_bytes());
+        b[82..86].copy_from_slice(&(vhot_o as u32).to_le_bytes());
+        b[86..90].copy_from_slice(&(pt_o as u32).to_le_bytes());
+        b[90..94].copy_from_slice(&(lgt_o as u32).to_le_bytes());
+        b[94..98].copy_from_slice(&(norm_o as u32).to_le_bytes());
+        b[98..102].copy_from_slice(&(pgon_o as u32).to_le_bytes());
+        b[102..106].copy_from_slice(&(node_o as u32).to_le_bytes());
+        b[106..110].copy_from_slice(&(mod_sz as u32).to_le_bytes());
+
+        // subobj[0]: static housing.
+        b[obj_o + 69..obj_o + 71].copy_from_slice(&1i16.to_le_bytes()); // child = 1
+        b[obj_o + 71..obj_o + 73].copy_from_slice(&(-1i16).to_le_bytes()); // next = -1
+        b[obj_o + 79..obj_o + 81].copy_from_slice(&1u16.to_le_bytes()); // num_verts = 1
+        b[obj_o + 83..obj_o + 85].copy_from_slice(&1u16.to_le_bytes()); // num_lights = 1
+        b[obj_o + 87..obj_o + 89].copy_from_slice(&1u16.to_le_bytes()); // num_norms = 1
+        b[obj_o + 91..obj_o + 93].copy_from_slice(&1u16.to_le_bytes()); // num_nodes = 1
+
+        // subobj[1]: slider moving along (0, 0, -1), range [0.0, 0.7], matching swchup.bin.
+        let so = obj_o + 93;
+        b[so + 8] = 2; // mv = MD_SUB_SLIDE
+        b[so + 9..so + 13].copy_from_slice(&0u32.to_le_bytes()); // parm = 0
+        b[so + 13..so + 17].copy_from_slice(&0.0_f32.to_le_bytes()); // min_range
+        b[so + 17..so + 21].copy_from_slice(&0.7_f32.to_le_bytes()); // max_range
+        // r0 = (0, 0, -1), r1 = (-1, 0, 0), r2 = (0, 1, 0)
+        for (i, v) in [0.0_f32, 0.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into_iter().enumerate() {
+            b[so + 21 + i * 4..so + 25 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        // pos = (0.17, 0.07, 0.35)
+        for (i, v) in [0.17_f32, 0.07, 0.35].into_iter().enumerate() {
+            b[so + 57 + i * 4..so + 61 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b[so + 69..so + 71].copy_from_slice(&(-1i16).to_le_bytes()); // child = -1
+        b[so + 71..so + 73].copy_from_slice(&(-1i16).to_le_bytes()); // next = -1
+        b[so + 73..so + 75].copy_from_slice(&0u16.to_le_bytes()); // vhot_start
+        b[so + 75..so + 77].copy_from_slice(&1u16.to_le_bytes()); // num_vhots
+        b[so + 77..so + 79].copy_from_slice(&1u16.to_le_bytes()); // vert_start
+        b[so + 79..so + 81].copy_from_slice(&1u16.to_le_bytes()); // num_verts
+        b[so + 81..so + 83].copy_from_slice(&1u16.to_le_bytes()); // light_start
+        b[so + 83..so + 85].copy_from_slice(&1u16.to_le_bytes()); // num_lights
+        b[so + 85..so + 87].copy_from_slice(&1u16.to_le_bytes()); // norm_start
+        b[so + 87..so + 89].copy_from_slice(&1u16.to_le_bytes()); // num_norms
+        b[so + 89..so + 91].copy_from_slice(&(n1_rel as u16).to_le_bytes()); // node_start
+        b[so + 91..so + 93].copy_from_slice(&1u16.to_le_bytes()); // num_nodes
+
+        // VHot 0 (subobj[1]): (-0.1, 0.2, -0.3)
+        b[vhot_o + 4..vhot_o + 8].copy_from_slice(&(-0.1_f32).to_le_bytes());
+        b[vhot_o + 8..vhot_o + 12].copy_from_slice(&(0.2_f32).to_le_bytes());
+        b[vhot_o + 12..vhot_o + 16].copy_from_slice(&(-0.3_f32).to_le_bytes());
+
+        // Vertex 0 (subobj[0]): (0.4, 0.5, -0.5)
+        for (i, v) in [0.4_f32, 0.5, -0.5].into_iter().enumerate() {
+            b[pt_o + i * 4..pt_o + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        // Vertex 1 (subobj[1]): (0.05, -0.15, -0.25)
+        for (i, v) in [0.05_f32, -0.15, -0.25].into_iter().enumerate() {
+            b[pt_o + 12 + i * 4..pt_o + 12 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+
+        // Light 0 (subobj[0]) and Light 1 (subobj[1]).
+        let pack = |x: i32, y: i32, z: i32, low2: u32| {
+            (((x as u32) & 0x3ff) << 22) | (((y as u32) & 0x3ff) << 12) | (((z as u32) & 0x3ff) << 2) | low2
+        };
+        b[lgt_o + 4..lgt_o + 8].copy_from_slice(&pack(50, -60, 70, 2).to_le_bytes());
+        b[lgt_o + 12..lgt_o + 16].copy_from_slice(&pack(120, -210, 300, 1).to_le_bytes());
+
+        // Norm 0 (subobj[0]) and Norm 1 (subobj[1]).
+        for (i, v) in [0.0_f32, -1.0, 0.0].into_iter().enumerate() {
+            b[norm_o + i * 4..norm_o + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [0.6_f32, -0.8, 0.0].into_iter().enumerate() {
+            b[norm_o + 12 + i * 4..norm_o + 12 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+
+        // Node 0 (subobj[0]): center (0.1, 0.2, 0.3).
+        b[node_o] = 4;
+        b[node_o + 1] = 0;
+        for (i, v) in [0.1_f32, 0.2, 0.3].into_iter().enumerate() {
+            b[node_o + 4 + i * 4..node_o + 4 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+
+        // Node 1 (subobj[1]): center (-0.01, 0.02, -0.19).
+        let n1 = node_o + n1_rel;
+        b[n1] = 4;
+        b[n1 + 1] = 1;
+        for (i, v) in [-0.01_f32, 0.02, -0.19].into_iter().enumerate() {
+            b[n1 + 4 + i * 4..n1 + 4 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn test_invert_lgmd_v4_slider_subobj_swaps_endpoints_and_preserves_world_geometry() {
+        let orig = make_test_slider_lgmd_v4();
+        let inv = invert_lgmd_v4_slider_subobj(&orig).expect("should invert valid slider LGMD v4");
+        let twice = invert_lgmd_v4_slider_subobj(&inv).expect("involution invert");
+
+        let obj_o = 132usize;
+        let so = obj_o + 93;
+        let vhot_o = obj_o + 93 * 2;
+        let pt_o = vhot_o + 16;
+        let lgt_o = pt_o + 12 * 2;
+        let norm_o = lgt_o + 8 * 2;
+        let node_o = norm_o + 12 * 2;
+        let n1 = node_o + 26;
+
+        let read_vec3 = |b: &[u8], off: usize| {
+            [read_f32_le(b, off), read_f32_le(b, off + 4), read_f32_le(b, off + 8)]
+        };
+        let world_pt = |b: &[u8], p: f32| {
+            let r0 = read_vec3(b, so + 21);
+            let r1 = read_vec3(b, so + 33);
+            let r2 = read_vec3(b, so + 45);
+            let pos = read_vec3(b, so + 57);
+            let v = read_vec3(b, pt_o + 12);
+            [
+                pos[0] + (v[0] + p) * r0[0] + v[1] * r1[0] + v[2] * r2[0],
+                pos[1] + (v[0] + p) * r0[1] + v[1] * r1[1] + v[2] * r2[1],
+                pos[2] + (v[0] + p) * r0[2] + v[1] * r1[2] + v[2] * r2[2],
+            ]
+        };
+        let world_norm = |b: &[u8]| {
+            let r0 = read_vec3(b, so + 21);
+            let r1 = read_vec3(b, so + 33);
+            let r2 = read_vec3(b, so + 45);
+            let n = read_vec3(b, norm_o + 12);
+            [
+                n[0] * r0[0] + n[1] * r1[0] + n[2] * r2[0],
+                n[0] * r0[1] + n[1] * r1[1] + n[2] * r2[1],
+                n[0] * r0[2] + n[1] * r1[2] + n[2] * r2[2],
+            ]
+        };
+        let assert_vec3_approx = |a: [f32; 3], b: [f32; 3]| {
+            for i in 0..3 {
+                assert!((a[i] - b[i]).abs() < 1e-5, "{:?} != {:?}", a, b);
+            }
+        };
+
+        assert_vec3_approx(read_vec3(&inv, so + 57), [0.17, 0.07, -0.35]);
+        assert_eq!(read_vec3(&inv, so + 21), [0.0, 0.0, 1.0]);
+        assert_eq!(read_vec3(&inv, so + 33), [1.0, 0.0, 0.0]);
+        assert_eq!(read_vec3(&inv, so + 45), [0.0, 1.0, 0.0]);
+
+        assert_vec3_approx(world_pt(&inv, 0.0), world_pt(&orig, 0.7));
+        assert_vec3_approx(world_pt(&inv, 0.7), world_pt(&orig, 0.0));
+        assert_vec3_approx(world_norm(&inv), world_norm(&orig));
+
+        // subobj[1] vhot, light normal, and node center rotated by (-x, -y, z).
+        assert_eq!(read_vec3(&inv, vhot_o + 4), [0.1, -0.2, -0.3]);
+        assert_eq!(read_vec3(&inv, n1 + 4), [0.01, -0.02, -0.19]);
+        let s10 = |v: u32| -> i32 {
+            let r = (v & 0x3ff) as i32;
+            if r >= 512 { r - 1024 } else { r }
+        };
+        let packed = read_u32_le(&inv, lgt_o + 12);
+        assert_eq!([s10(packed >> 22), s10(packed >> 12), s10(packed >> 2)], [-120, 210, 300]);
+        assert_eq!(packed & 3, 1);
+
+        // subobj[0] bytes remain untouched.
+        assert_eq!(&inv[pt_o..pt_o + 12], &orig[pt_o..pt_o + 12]);
+        assert_eq!(&inv[lgt_o..lgt_o + 8], &orig[lgt_o..lgt_o + 8]);
+        assert_eq!(&inv[norm_o..norm_o + 12], &orig[norm_o..norm_o + 12]);
+        assert_eq!(&inv[node_o..node_o + 22], &orig[node_o..node_o + 22]);
+
+        // Applying twice returns the original endpoints and geometry.
+        assert_vec3_approx(read_vec3(&twice, so + 57), read_vec3(&orig, so + 57));
+        assert_vec3_approx(world_pt(&twice, 0.0), world_pt(&orig, 0.0));
+        assert_vec3_approx(world_pt(&twice, 0.7), world_pt(&orig, 0.7));
+        assert_eq!(read_u32_le(&twice, lgt_o + 12), read_u32_le(&orig, lgt_o + 12));
+    }
+
+    #[test]
+    fn test_filter_and_transform_inverts_hd_swchup_when_tier2_enabled() {
+        let tmp = std::env::temp_dir().join(format!("t2_swchup_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("mods")).unwrap();
+
+        let hd_swchup = make_test_slider_lgmd_v4();
+        let expected_inv = invert_lgmd_v4_slider_subobj(&hd_swchup).unwrap();
+        let stock_swchup = b"STOCK_SWCHUP".to_vec();
+
+        {
+            let mut zw = ZipWriter::new(File::create(tmp.join("mods/thiefee.kpf")).unwrap());
+            zw.start_file("obj/swchup.bin", SimpleFileOptions::default()).unwrap();
+            zw.write_all(&hd_swchup).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let cats = RemasterCatalogs::load(&tmp);
+        let mut opened = HashMap::new();
+
+        // unshadow_tier2 = true -> inverted HD swchup.bin from mods/thiefee.kpf.
+        let mut entries_hd = BTreeMap::new();
+        stage_memory(&mut entries_hd, "obj/swchup.bin", stock_swchup.clone());
+        let out_hd = filter_and_transform_entries(
+            entries_hd,
+            &BuildOptions {
+                unshadow_tier2: true,
+                ..BuildOptions::default()
+            },
+            &cats,
+            &mut opened,
+            false,
+        )
+        .expect("filter hd");
+        let got_hd = out_hd
+            .get("obj/swchup.bin")
+            .expect("swchup present")
+            .src
+            .read_bytes(&mut opened)
+            .unwrap();
+        assert_eq!(got_hd, expected_inv);
+
+        // unshadow_tier2 = false -> stock T2 swchup.bin kept.
+        let mut entries_stock = BTreeMap::new();
+        stage_memory(&mut entries_stock, "obj/swchup.bin", stock_swchup.clone());
+        let out_stock = filter_and_transform_entries(
+            entries_stock,
+            &BuildOptions {
+                unshadow_tier2: false,
+                ..BuildOptions::default()
+            },
+            &cats,
+            &mut opened,
+            false,
+        )
+        .expect("filter stock");
+        let got_stock = out_stock
+            .get("obj/swchup.bin")
+            .expect("swchup present")
+            .src
+            .read_bytes(&mut opened)
+            .unwrap();
+        assert_eq!(got_stock, stock_swchup);
+
+        // Missing mods/thiefee.kpf -> stock T2 swchup.bin kept even when unshadow_tier2 = true.
+        let empty_tmp = tmp.join("empty");
+        fs::create_dir_all(&empty_tmp).unwrap();
+        let empty_cats = RemasterCatalogs::load(&empty_tmp);
+        let mut entries_fallback = BTreeMap::new();
+        stage_memory(&mut entries_fallback, "obj/swchup.bin", stock_swchup.clone());
+        let out_fallback = filter_and_transform_entries(
+            entries_fallback,
+            &BuildOptions {
+                unshadow_tier2: true,
+                ..BuildOptions::default()
+            },
+            &empty_cats,
+            &mut opened,
+            false,
+        )
+        .expect("filter fallback");
+        let got_fallback = out_fallback
+            .get("obj/swchup.bin")
+            .expect("swchup present")
+            .src
+            .read_bytes(&mut opened)
+            .unwrap();
+        assert_eq!(got_fallback, stock_swchup);
 
         let _ = fs::remove_dir_all(&tmp);
     }
