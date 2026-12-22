@@ -1,4 +1,7 @@
-use crate::darkdb::{generate_trapflags_dml, parse_dark_db};
+use crate::darkdb::{
+    generate_trapflags_dml, is_t1_colliding_mission_module, parse_dark_db,
+    sanitize_t2_mis_scr_modules,
+};
 use crate::detect::{find_ci_path, T2_MISSION_NUMS};
 use crate::dml::{ensure_script_directives, extract_unfingerprinted_dbmod_scripts, patch_dml_content};
 use crate::ffmpeg::{convert_movies_parallel, extract_mission_thumbs_only, MovieJob};
@@ -1351,7 +1354,7 @@ fn hoist_mission_dbmod_scripts(
             continue;
         };
         for mname in extract_unfingerprinted_dbmod_scripts(&raw) {
-            if mname.eq_ignore_ascii_case("squirrel") {
+            if mname.eq_ignore_ascii_case("squirrel") || is_t1_colliding_mission_module(&mname) {
                 continue;
             }
             let seen = seen_by_mission.entry(mis_dir.to_string()).or_default();
@@ -1375,6 +1378,28 @@ fn hoist_mission_dbmod_scripts(
             .unwrap_or_else(|| b"DML1\r\n".to_vec());
         let updated = ensure_script_directives(&raw, &mods);
         stage_memory(filtered, dml_key, updated);
+    }
+}
+
+fn sanitize_staged_t2_mission_scr_modules(
+    filtered: &mut BTreeMap<String, StagedEntry>,
+    opened_zips: &mut HashMap<PathBuf, ZipArchive<File>>,
+) {
+    let mut patches: Vec<(String, Vec<u8>)> = Vec::new();
+    for &m in T2_MISSION_NUMS {
+        let mkey = format!("miss{}.mis", m);
+        let Some(entry) = filtered.get(&mkey) else {
+            continue;
+        };
+        let Ok(mis_bytes) = entry.src.read_bytes(opened_zips) else {
+            continue;
+        };
+        if let Some(patched) = sanitize_t2_mis_scr_modules(&mis_bytes) {
+            patches.push((mkey, patched));
+        }
+    }
+    for (mkey, patched) in patches {
+        stage_memory(filtered, mkey, patched);
     }
 }
 
@@ -1406,6 +1431,7 @@ fn stage_overlay_and_trapflags(
 
     stage_dynamic_trapflags_dmls(filtered, opened_zips);
     hoist_mission_dbmod_scripts(filtered, opened_zips);
+    sanitize_staged_t2_mission_scr_modules(filtered, opened_zips);
     Ok(())
 }
 
@@ -2167,16 +2193,28 @@ mod tests {
         let convict_pos = m6.find("#script \"convict\"").unwrap();
         assert!(convict_pos > fp_end);
 
-        for (k, expected) in [
-            ("miss5.mis.dml", "#script \"miss12\""),
-            ("miss10.mis.dml", "#script \"miss12\""),
-            ("miss15.mis.dml", "#script \"miss12\""),
-            ("miss7.mis.dml", "#script \"miss03\""),
-            ("miss9.mis.dml", "#script \"miss11\""),
-            ("miss16.mis.dml", "#script \"miss11\""),
-        ] {
-            let txt = read_dml(k, &mut opened);
-            assert!(txt.contains(expected), "{} missing {}", k, expected);
+        for ov in OVERLAY_DMLS {
+            for mname in extract_unfingerprinted_dbmod_scripts(ov.bytes) {
+                assert!(
+                    !is_t1_colliding_mission_module(&mname),
+                    "overlay {} must not request T1 colliding module {}",
+                    ov.kpf_path,
+                    mname
+                );
+            }
+        }
+        for k in filtered.keys().cloned().collect::<Vec<_>>() {
+            if k.ends_with(".mis.dml") {
+                let txt = read_dml(&k, &mut opened);
+                for mname in extract_unfingerprinted_dbmod_scripts(txt.as_bytes()) {
+                    assert!(
+                        !is_t1_colliding_mission_module(&mname),
+                        "hoisted {} must not request T1 colliding module {}",
+                        k,
+                        mname
+                    );
+                }
+            }
         }
     }
 }

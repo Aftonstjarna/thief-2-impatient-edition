@@ -1,5 +1,4 @@
 // Mission 16: Sabotage at Soulforge Scripts for Thief II (Thief1Remastered Engine 4.9)
-// (HealingWaterFont is loaded natively via #script "miss11")
 
 class Karras extends SqRootScript
 {

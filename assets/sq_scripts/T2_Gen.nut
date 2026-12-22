@@ -2492,6 +2492,77 @@ class LastMissionLoot extends SqRootScript
     }
 }
 
+class ResetLockbox extends SqRootScript
+{
+    function OnNowUnlocked()
+    {
+        if (Property.Possessed(self, "CfgTweqBlink"))
+            Property.Add(self, "StTweqBlink");
+        if (Property.Possessed(self, "StTweqBlink"))
+        {
+            ActReact.React("tweq_control", 1.0, self, 0, eTweqType.kTweqTypeFlicker, eTweqDo.kTweqDoActivate);
+            Property.Set(self, "StTweqBlink", "Cur Time", 0);
+            Property.Set(self, "StTweqBlink", "Frame #", 1);
+        }
+    }
+
+    function OnTweqComplete()
+    {
+        if (message().Type != eTweqType.kTweqTypeFlicker)
+            return;
+        if (!Link.AnyExist("~Lock", self))
+            return;
+        local lockedObj = LinkDest(Link.GetOne("~Lock", self));
+        if (lockedObj != 0 && Link.AnyExist("~AIDoor", lockedObj))
+            OnNowUnlocked();
+        else
+            Property.SetSimple(self, "Locked", 1);
+    }
+}
+
+class HealingWaterFont extends SqRootScript
+{
+    function SetFontActive(on)
+    {
+        local msg = on ? "TurnOn" : "TurnOff";
+        SendMessage(self, msg);
+        if (Link.AnyExist("~ParticleAttachement", self))
+            Link.BroadcastOnAllLinks(self, msg, "~ParticleAttachement");
+    }
+
+    function OnSim()
+    {
+        if (message().starting)
+        {
+            SetData("Charged", 1);
+            SetFontActive(true);
+        }
+    }
+
+    function OnFrobWorldEnd()
+    {
+        local charged = IsDataSet("Charged") ? GetData("Charged") : 1;
+        if (!charged)
+            return;
+        local frobber = message().Frobber;
+        local stim = Object.Named("RestoreStim");
+        if (frobber != 0 && stim != 0)
+            Damage.Damage(frobber, self, -4, stim);
+        SetData("Charged", 0);
+        SetFontActive(false);
+        SetOneShotTimer("Recharged", 180.0);
+    }
+
+    function OnTimer()
+    {
+        if (message().name == "Recharged")
+        {
+            SetData("Charged", 1);
+            SetFontActive(true);
+        }
+    }
+}
+
 class T2TrapRelay extends T2StdTrap
 {
     function Trigger(isOn)

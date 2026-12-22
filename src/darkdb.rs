@@ -139,6 +139,75 @@ fn parse_scr_modules_chunk(payload: &[u8]) -> Vec<String> {
     mods
 }
 
+/// Returns true if `name` (with optional `.osm` suffix) matches a Thief 1 Remastered
+/// 2-digit mission script DLL (`miss01`..=`miss16`), which shadows `convict`'s `VictoryCheck`.
+pub(crate) fn is_t1_colliding_mission_module(name: &str) -> bool {
+    let trimmed = name.trim();
+    let base = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".osm") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+    if base.len() != 6 || !base[..4].eq_ignore_ascii_case("miss") {
+        return false;
+    }
+    let digits = &base[4..];
+    digits.bytes().all(|b| b.is_ascii_digit())
+        && digits
+            .parse::<u32>()
+            .is_ok_and(|n| (1..=16).contains(&n))
+}
+
+/// Rewrites colliding Thief 1 `miss01`..`miss16` slots inside a mission's `ScrModules` chunk
+/// in place (prefixing them with `t2_`, zero-padded to 128 bytes) so chunk lengths and TOC
+/// offsets stay unchanged. Returns `Some(patched)` only when at least one slot changed.
+pub(crate) fn sanitize_t2_mis_scr_modules(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 8 {
+        return None;
+    }
+    let toc_off = read_u32_le(data, 0)? as usize;
+    let count = read_u32_le(data, toc_off)? as usize;
+    let toc_end = toc_off.checked_add(4)?.checked_add(count.checked_mul(20)?)?;
+    if toc_end > data.len() {
+        return None;
+    }
+
+    let mut patched: Option<Vec<u8>> = None;
+    for i in 0..count {
+        let ent_off = toc_off + 4 + i * 20;
+        let raw_name = &data[ent_off..ent_off + 12];
+        let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(12);
+        if &raw_name[..name_len] != b"ScrModules" {
+            continue;
+        }
+        let chunk_off = read_u32_le(data, ent_off + 12)? as usize;
+        let chunk_len = read_u32_le(data, ent_off + 16)? as usize;
+        let pay_start = chunk_off.checked_add(24)?;
+        let pay_end = pay_start.checked_add(chunk_len)?;
+        if pay_end > data.len() {
+            continue;
+        }
+        let n_slots = chunk_len / 128;
+        for s in 0..n_slots {
+            let slot_start = pay_start + s * 128;
+            let slot = &data[slot_start..slot_start + 128];
+            let nul = slot.iter().position(|&b| b == 0).unwrap_or(128);
+            let name = String::from_utf8_lossy(&slot[..nul]);
+            if is_t1_colliding_mission_module(&name) {
+                let replacement = format!("t2_{}", name.trim());
+                let rep_bytes = replacement.as_bytes();
+                let buf = patched.get_or_insert_with(|| data.to_vec());
+                let dst = &mut buf[slot_start..slot_start + 128];
+                dst.fill(0);
+                let copy_len = rep_bytes.len().min(127);
+                dst[..copy_len].copy_from_slice(&rep_bytes[..copy_len]);
+            }
+        }
+    }
+
+    patched
+}
+
 fn parse_gam_file_chunk(payload: &[u8]) -> Option<String> {
     let nul = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
     let raw = String::from_utf8_lossy(&payload[..nul]).trim().replace('\\', "/");
@@ -695,5 +764,36 @@ mod tests {
         assert!(compat.contains("\"Script 0\" \"T2RotateLever\""));
         assert!(compat.contains("\"Don't Inherit\" TRUE"));
         assert!(!compat.contains("\nObjProp \"TorchLever\" \"Scripts\""));
+    }
+
+    #[test]
+    fn test_sanitize_t2_mis_scr_modules() {
+        assert!(is_t1_colliding_mission_module("miss03"));
+        assert!(is_t1_colliding_mission_module("miss12.osm"));
+        assert!(is_t1_colliding_mission_module("MISS16"));
+        assert!(!is_t1_colliding_mission_module("miss7"));
+        assert!(!is_t1_colliding_mission_module("convict"));
+        assert!(!is_t1_colliding_mission_module("gen"));
+        assert!(!is_t1_colliding_mission_module("miss17"));
+        assert!(!is_t1_colliding_mission_module("miss00"));
+
+        let mut scr_mods = vec![0u8; 512];
+        scr_mods[..7].copy_from_slice(b"convict");
+        scr_mods[128..134].copy_from_slice(b"miss12");
+        scr_mods[256..259].copy_from_slice(b"gen");
+        scr_mods[384..390].copy_from_slice(b"miss10");
+
+        let mis_bytes = build_mock_dark_db(&[("ScrModules", &scr_mods)]);
+        let patched = sanitize_t2_mis_scr_modules(&mis_bytes).expect("should patch colliding slots");
+        assert_eq!(patched.len(), mis_bytes.len());
+        let parsed = parse_dark_db(&patched).expect("patched db parses");
+        assert_eq!(parsed.scr_modules, vec!["convict", "t2_miss12", "gen", "t2_miss10"]);
+
+        let mut clean_mods = vec![0u8; 384];
+        clean_mods[..7].copy_from_slice(b"convict");
+        clean_mods[128..131].copy_from_slice(b"gen");
+        clean_mods[256..261].copy_from_slice(b"miss7");
+        let clean_bytes = build_mock_dark_db(&[("ScrModules", &clean_mods)]);
+        assert!(sanitize_t2_mis_scr_modules(&clean_bytes).is_none());
     }
 }

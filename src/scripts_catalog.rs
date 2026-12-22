@@ -884,6 +884,8 @@ mod tests {
         assert_eq!(cat.classify_script("AICheatScript"), ScriptSupport::T2Squirrel);
         assert_eq!(cat.classify_script("WelcomeRoom"), ScriptSupport::T2Squirrel);
         assert_eq!(cat.classify_script("TrapFrobber"), ScriptSupport::T2Squirrel);
+        assert_eq!(cat.classify_script("ResetLockbox"), ScriptSupport::T2Squirrel);
+        assert_eq!(cat.classify_script("HealingWaterFont"), ScriptSupport::T2Squirrel);
         assert_eq!(cat.classify_script("UnknownModTrap"), ScriptSupport::Missing);
         assert_eq!(cat.classify_module("tnhScript"), ModuleSupport::Unsupported32Bit);
         assert_eq!(cat.classify_module("miss16.osm"), ModuleSupport::T2SquirrelEmulated);

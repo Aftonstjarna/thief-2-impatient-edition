@@ -1,7 +1,6 @@
 DML1
 
 #script "squirrel"
-#script "miss12"
 
 -ObjProp 151 "DiffDestroy"
 -ObjProp 284 "DiffDestroy"
