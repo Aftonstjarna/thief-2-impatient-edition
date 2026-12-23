@@ -87,6 +87,12 @@ On Windows, cross-compilation from Linux is also supported via `cargo-xwin` or G
 
 ## Changelog
 
+### v1.0.0-beta.9
+- **HD switch slider orientation fix**: Inverted the HD `swchup.bin` slider axis so on/off positions match *Thief II*.
+- **Cemetery gate & courier fix**: Locked `TheNote` in `Courier::OnBeginScript` so `ThePagan` can unlock the cemetery gate (*Trace the Courier*).
+- **Consumable stack fix**: Stopped potion and flash mine stacks from double-consuming items in `T2_Gen.nut`.
+- **GOG Remastered auto-detection**: Added GOG *Thief: The Dark Project Remastered* install detection via Windows GOG registry keys (`1477689565`) and common Windows/Linux install paths.
+
 ### v1.0.0-beta.8
 - **Items Wheel stack count fix**: Fixed the Remastered dynamic Items Wheel showing the wrong or non-updating count when carrying multiple distinct stacks of items that share a base archetype (such as keys in *Eavesdropping*).
 - **Items Wheel 3D icon & color fix**: Fixed the Remastered dynamic Items Wheel rendering the base archetype model instead of each carried item's actual model and color (such as colored keys and the *Shipping Label* in *Shipping ... and Receiving*). Works across *Thief II*, *The Black Parade*, and *Thief: The Dark Project*.
